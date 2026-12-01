@@ -51,13 +51,17 @@ subtasks:
 
 部署在存放数据的那台机器上，组员通过浏览器访问。
 
+**原则：先复制一份数据集，网站直接就地修改这份副本。除数据集本身外不另存任何东西（没有数据库，也没有 segments 文件）。** 原始数据集不动，作为备份。
+
 ### 2.1 功能
 
-- **Episode 列表**：显示每条 episode 的状态、当前占用人、标注人、检查人。
-- **状态流转**：`未开始 → 编辑中 → 已完成 → 已检查`。
-  - "已检查"建议由标注人以外的另一个人确认。
-  - 检查不通过时退回"编辑中"，并附上备注。
-- **占用锁**：进入编辑时加锁，锁带超时（例如 30 分钟无操作自动释放），避免有人关掉页面后数据一直被锁住。其他人可以看到"xxx 正在编辑"。
+- **Episode 列表**：显示每条 episode 的状态和当前占用人。
+- **状态**：不单独存储，每次从数据集本身推出来（见 2.4）。
+  - `未标注`：这条 episode 里还有帧是原始 task。
+  - `编辑中`：有人持有内存锁。
+  - `已完成`：所有帧都已是子任务 task。
+  - 不设"已检查"状态，交叉检查靠组内人工约定。
+- **占用锁**：只保存在服务进程的内存里，不落盘。进入编辑时加锁，锁带超时（例如 30 分钟无操作自动释放），避免有人关掉页面后数据一直被锁住。其他人可以看到"xxx 正在编辑"。服务重启后锁全部清空，这是可以接受的。
 - **编辑页**：
   - 多路相机同步播放。
   - 可以拖动进度条，也可以逐帧前进或后退。
@@ -79,47 +83,36 @@ v3 格式会把多个 episode 拼进同一个 mp4 文件，所以网页不能直
 - **不剪静止帧**，这一轮不做。
 - **顺序**：正常情况下子任务 id 单调递增。如果 episode 里有失败后重做的过程，可以如实标成回退，但要在备注里注明。
 
-### 2.4 输出格式
+### 2.4 写入数据集（就地修改）
 
-网站只写自己的数据库（建议用 SQLite），并导出一份 `segments.json`，**不直接修改数据集**：
+数据集本身就是唯一的存储：一条 episode 的切分结果就是它各帧的 `task_index`，网页打开时也是从这里读回边界。
 
-```json
-{
-  "subtasks_version": "2026-12-xx",
-  "episodes": {
-    "0": {
-      "status": "checked",
-      "annotator": "A", "reviewer": "B",
-      "segments": [
-        {"start": 0,   "end": 412,  "subtask_id": 0},
-        {"start": 412, "end": 1630, "subtask_id": 1}
-      ]
-    }
-  }
-}
-```
+**初始化（启动网站前做一次）**：
+- 把 `subtasks.yaml` 里的子任务**追加**到 `meta/tasks.parquet`，排在原始 task 后面。比如原始 task 是 `task_index=0`，子任务依次是 `1..N`。
+- 更新 `meta/info.json` 的 `total_tasks`。
+- 这样标注过程中，原始 task 和子任务可以同时存在，数据集始终是能正常加载的状态。
 
-`end` 不包含在本段内，所以要满足 `segments[i].end == segments[i+1].start`，并且最后一段的 `end` 等于 episode 的总帧数。
+**每次保存一条 episode**：
+1. 校验：段落连续覆盖全部帧，子任务都在清单里。
+2. 改 `data/**/*.parquet`：按 `episode_index` 和 `frame_index` 重写这条 episode 的 `task_index` 列。
+3. 改 `meta/episodes/**/*.parquet`：把这条 episode 的 `tasks` 列表改成它实际用到的子任务文本。
+4. 写文件时先写临时文件，再原子替换，防止写到一半中断把文件写坏。
 
+**并发**：v3 的一个 parquet 文件里装着多条 episode，两个人同时保存可能写同一个文件。所以服务端所有写操作必须**串行化**（一把全局写锁），每次都"读最新文件 → 只改自己那条 episode → 写回"。
+
+**全部完成后的收尾（一次性脚本）**：
+- 确认已经没有帧还在用原始 task。
+- 从 `meta/tasks.parquet` 里删掉原始 task，把子任务的 `task_index` 重新编号为 `0..N-1`，同步重写所有 data parquet 的 `task_index` 列，更新 `total_tasks`。
+  - 不删也能训练，但 planner 的 `training_vocabulary`（[planner.py:283](../src/lerobot/rollout/planner.py#L283)）会把 `tasks.parquet` 里的所有字符串都当成可用指令，原始 task 留着会混进去。
+- 视频和 `stats.json` 都不受影响，不用改。
+- 清掉 HF datasets 的缓存，用 `LeRobotDataset` 加载，随机抽帧检查 `item["task"]` 是否和标注一致（读取路径见 [dataset_reader.py:529](../src/lerobot/datasets/dataset_reader.py#L529)）。
+
+注意：仓库自带的 `modify_tasks`（[dataset_tools.py:1472](../src/lerobot/datasets/dataset_tools.py#L1472)）只能按整条 episode 设置 task，**不能逐帧设置**，所以写入逻辑要自己实现。
 ---
 
-## 3. 把标注写回数据集
+## 3. （已合并到 2.4）
 
-先复制一份数据集，然后在副本上就地修改，原始数据不动。
-
-转换脚本 `apply_segments.py` 的步骤：
-1. **校验**：每条 episode 的段落必须连续覆盖全部帧；`subtask_id` 必须在清单里；只处理状态为"已检查"的 episode。
-2. **重写 `meta/tasks.parquet`**：每个子任务文本一行，`task_index` 等于子任务 id。
-3. **改 `data/**/*.parquet`**：按 `episode_index` 和 `frame_index` 重写 `task_index` 列。
-4. **改 `meta/episodes/**/*.parquet`**：把每条 episode 的 `tasks` 列表改成它实际用到的子任务文本。
-5. **改 `meta/info.json`**：更新 `total_tasks`。
-6. **不需要改的**：视频和 `stats.json` 都不受影响，不用改。
-7. **清缓存并验证**：
-   - 清掉 HF datasets 的缓存。
-   - 用 `LeRobotDataset` 加载新数据集，随机抽一些帧，检查 `item["task"]` 和标注是否一致。
-   - 读取路径见 [dataset_reader.py:529](../src/lerobot/datasets/dataset_reader.py#L529)。
-
-注意：仓库自带的 `modify_tasks`（[dataset_tools.py:1472](../src/lerobot/datasets/dataset_tools.py#L1472)）只能按整条 episode 设置 task，**不能逐帧设置**，所以这里要自己写转换脚本。
+标注直接写入数据集副本，不再有单独的转换步骤。
 
 ---
 
@@ -254,10 +247,10 @@ v3 格式会把多个 episode 拼进同一个 mp4 文件，所以网页不能直
 | # | 事项 | 依赖 | 产出 |
 |---|---|---|---|
 | 1 | 定子任务清单和标注规范 | — | `subtasks.yaml` |
-| 2 | 搭标注网站 | 1 | 局域网网页 |
+| 2 | 复制数据集，初始化子任务，搭标注网站 | 1 | 数据集副本 + 局域网网页 |
 | 3 | 先每人标 2–3 条，对齐边界标准 | 2 | 修订后的标注规范 |
-| 4 | 全量标注和交叉检查 | 3 | `segments.json` |
-| 5 | 写回数据集副本并验证 | 4 | 新数据集 |
+| 4 | 全量标注和交叉检查（直接写入副本） | 3 | 已标注的数据集副本 |
+| 5 | 收尾：删除原始 task、重新编号、验证 | 4 | 新数据集 |
 | 6 | pi05 LoRA 训练，跑 prompt 遵循检验 | 5 | pi05 checkpoint |
 | 7 | 生成 planner 微调数据，微调，离线评估 | 4 | planner 模型和服务 |
 | 8 | 真机测试：先手动切换，再 autosteer | 6, 7 | 分阶段成功率 |
