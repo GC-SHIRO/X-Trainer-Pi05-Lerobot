@@ -1,0 +1,23 @@
+# 子任务清单：所有子任务定义的唯一来源。
+# 标注网站、pi05 训练数据、planner 的 instructions / system_prompt 都从这里读。
+#
+# 规则：
+#   - id 唯一、不变（改了 id 已标注的数据就对不上了）
+#   - text 写进数据集作为 task 字符串，必须唯一；全部小写，不要用下划线
+#   - 列表顺序 = 折纸的正常顺序（网页按这个顺序自动建议下一步，finalize 也按这个顺序重新编号）
+#   - end_state 写这一步结束时画面上能看到的状态，是标注边界的依据
+#   - 开始标注后不要删改已有条目，只能在末尾追加（追加后重新跑 init）
+
+goal: fold the box
+
+subtasks:
+  - id: 0
+    text: "fold the box. step: flatten the sheet"
+    end_state: "纸张完全展平，四角贴合桌面"
+  - id: 1
+    text: "fold the box. step: fold left flap"
+    end_state: "左侧翻折到位并压平"
+  - id: 2
+    text: "fold the box. step: fold right flap"
+    end_state: "右侧翻折到位并压平"
+  # ... 按实际流程补全，一般 10–20 步

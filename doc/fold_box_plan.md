@@ -49,7 +49,7 @@ subtasks:
 
 ## 2. 数据标注网站（局域网，多人协作）
 
-部署在存放数据的那台机器上，组员通过浏览器访问。
+部署在存放数据的那台机器上，组员通过浏览器访问。实现和用法见 [tools/subtask_annotator/](../tools/subtask_annotator/README.md)。
 
 **原则：先复制一份数据集，网站直接就地修改这份副本。除数据集本身外不另存任何东西（没有数据库，也没有 segments 文件）。** 原始数据集不动，作为备份。
 
@@ -81,7 +81,7 @@ v3 格式会把多个 episode 拼进同一个 mp4 文件，所以网页不能直
 - **连续覆盖，不留空隙**：每一帧必须属于且只属于一个子任务。
 - **边界只用帧号记录**，不用时间戳。边界帧归属于下一段。
 - **不剪静止帧**，这一轮不做。
-- **顺序**：正常情况下子任务 id 单调递增。如果 episode 里有失败后重做的过程，可以如实标成回退，但要在备注里注明。
+- **顺序**：正常情况下按清单顺序递增。如果 episode 里有失败后重做的过程，如实标成回退即可，网页会提示但允许保存。
 
 ### 2.4 写入数据集（就地修改）
 
@@ -104,7 +104,7 @@ v3 格式会把多个 episode 拼进同一个 mp4 文件，所以网页不能直
 - 确认已经没有帧还在用原始 task。
 - 从 `meta/tasks.parquet` 里删掉原始 task，把子任务的 `task_index` 重新编号为 `0..N-1`，同步重写所有 data parquet 的 `task_index` 列，更新 `total_tasks`。
   - 不删也能训练，但 planner 的 `training_vocabulary`（[planner.py:283](../src/lerobot/rollout/planner.py#L283)）会把 `tasks.parquet` 里的所有字符串都当成可用指令，原始 task 留着会混进去。
-- 视频和 `stats.json` 都不受影响，不用改。
+- 视频不受影响。`stats.json` 里 `task_index` 的统计量会过期，但训练只归一化 state/action，不用重算。
 - 清掉 HF datasets 的缓存，用 `LeRobotDataset` 加载，随机抽帧检查 `item["task"]` 是否和标注一致（读取路径见 [dataset_reader.py:529](../src/lerobot/datasets/dataset_reader.py#L529)）。
 
 注意：仓库自带的 `modify_tasks`（[dataset_tools.py:1472](../src/lerobot/datasets/dataset_tools.py#L1472)）只能按整条 episode 设置 task，**不能逐帧设置**，所以写入逻辑要自己实现。
