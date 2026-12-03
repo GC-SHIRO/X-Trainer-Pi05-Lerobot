@@ -90,7 +90,7 @@ def test_dobot_move_joints_sends_motion_command():
     arm.move_joints(np.deg2rad([1, 2, 3, 4, 5, 6]))
 
     assert FakeSocket.created[1].sent[-1] == (
-        b"ServoJ(1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,0.030303,gain=500)\n"
+        b"ServoJ(1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,0.047619,gain=500)\n"
     )
 
 
@@ -118,7 +118,7 @@ def test_make_joint_command_rejects_bad_shape():
 
 def test_make_joint_command_matches_reference_servoj_format():
     assert make_joint_command([1, 2, 3, 4, 5, 6]) == (
-        "ServoJ(1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,0.030303,gain=500)"
+        "ServoJ(1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,0.047619,gain=500)"
     )
 
 
