@@ -150,6 +150,10 @@ collect_data/
 图像与观测按同一帧号对应。转换器按固定 FPS 生成时间轴，因此
 `--fps` 要与采集实际频率一致；仅处理自己采集或可信来源的 pickle 数据。
 
+> 现有采集脚本实际约 **21 Hz**（各批原始数据按 pkl 写入时间实测 21–22 Hz，并非 30），
+> 转换时用 `--fps 21`。早先按 `--fps 30` 转换的数据集时间轴被压缩了约 1.4 倍，
+> 帧本身没问题，只需改时间轴（Box_280 已改为 21）。真机 `--control-hz` 默认也已改为 21。
+
 本仓库也提供硬件检查入口：
 
 ```bash
@@ -166,7 +170,7 @@ python scripts/xtrainer/convert_raw_to_lerobot.py \
   --output /data/xtrainer/dataset_v3 \
   --repo-id xtrainer/pi05 \
   --task "将桌面上的方块放入收纳盒" \
-  --fps 30
+  --fps 21
 ```
 
 输出目录必须是新目录。默认生成视频，追加 `--images` 可存为图片。
@@ -194,7 +198,7 @@ python scripts/xtrainer/convert_raw_to_lerobot_turbo.py \
   --output /data/xtrainer/dataset_v3 \
   --repo-id xtrainer/pi05 \
   --task "将桌面上的方块放入收纳盒" \
-  --fps 30 \
+  --fps 21 \
   --workers 4 --prefetch 16 --encoder-threads 2
 ```
 
@@ -438,13 +442,14 @@ python scripts/xtrainer/serve_mock_policy.py --host 0.0.0.0 --port 8000
 python scripts/xtrainer/run_real.py \
   --host 127.0.0.1 --port 8000 \
   --task "将吸管插进杯子里" \
-  --control-hz 33 \
+  --control-hz 21 \
   --action-horizon 32 \
   --max-steps 1000 \
   --execute
 ```
 
 `--execute` 会实际使能并移动机器人。任务描述、相机朝向和夹爪方向与训练保持一致。
+`--control-hz` 要与训练数据的实际采集频率一致（默认 21），否则动作会被加速或放慢执行。
 服务器默认预测 50 步，客户端执行前 32 步后重新获取观测。
 IP、串口与相机参数由客户端命令行设置，服务端配置不控制这些设备参数。
 
