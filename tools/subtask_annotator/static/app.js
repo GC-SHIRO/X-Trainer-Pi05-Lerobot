@@ -8,8 +8,7 @@ const $ = (sel) => document.querySelector(sel);
 const HEARTBEAT_MS = 60 * 1000;
 
 let META = null; // /api/meta
-let SUB_BY_ID = new Map(); // subtask id -> {id, text, end_state, group, order, stage, variant, alts}
-let STAGES = []; // stage -> [subtask id, ...]（同组二选一的在同一个 stage 里）
+let SUB_BY_ID = new Map(); // subtask id -> {id, text, end_state, order}
 
 function getUser() {
   return localStorage.getItem("annotator.user") || "";
@@ -70,36 +69,10 @@ function subColor(id) {
   return `hsl(${hue.toFixed(0)}, 55%, 45%)`;
 }
 
-// 步骤号：同组（二选一）的子任务共用一个步骤号，加 a/b/c 区分，如 6a、6b
-function stepNo(id) {
-  const sub = SUB_BY_ID.get(id);
-  return sub ? `${sub.stage + 1}${sub.variant}` : "?";
-}
-
+// 界面上直接用 subtasks.yaml 里的 id 作编号（0、1、2 …），按数字键选择
 function subLabel(id) {
   const sub = SUB_BY_ID.get(id);
-  return sub ? `${stepNo(id)}. ${sub.text}` : "（未选择）";
-}
-
-// 给每个子任务算 order（清单位置）、stage（第几步）、variant（组内字母）、alts（同组其他 id）
-function indexSubtasks(subtasks) {
-  let stage = -1;
-  let prevGroup = null;
-  const byStage = [];
-  subtasks.forEach((s, order) => {
-    if (!s.group || s.group !== prevGroup) stage++;
-    prevGroup = s.group || null;
-    (byStage[stage] = byStage[stage] || []).push(s.id);
-    SUB_BY_ID.set(s.id, { ...s, order, stage });
-  });
-  byStage.forEach((ids) => {
-    ids.forEach((id, k) => {
-      const sub = SUB_BY_ID.get(id);
-      sub.variant = ids.length > 1 ? "abcdefgh"[k] : "";
-      sub.alts = ids;
-    });
-  });
-  return byStage;
+  return sub ? `${sub.id}. ${sub.text}` : "（未选择）";
 }
 
 // ============================================================================
@@ -221,7 +194,6 @@ const Editor = {
     });
     $("#btn-split").addEventListener("click", () => this.split());
     $("#btn-delete-boundary").addEventListener("click", () => this.deleteBoundary());
-    $("#btn-alt").addEventListener("click", () => this.cycleAlternative());
     $("#btn-save").addEventListener("click", () => this.save());
 
     const tl = $("#timeline");
@@ -258,11 +230,6 @@ const Editor = {
       `Episode ${epIndex} · ${this.ep.length} 帧 · ${fmtTime(this.ep.length / this.ep.fps)}`;
     await this.acquireLock();
 
-    // 完全没标过：整条先默认成第一个子任务，之后每次切分自动建议下一个
-    if (!this.readonly && this.segments.length === 1 && this.segments[0].subtask_id === null && META.subtasks.length) {
-      this.segments[0].subtask_id = META.subtasks[0].id;
-      this.dirty = true;
-    }
     this.buildVideos();
     this.render();
     this.setMsg("");
@@ -339,7 +306,7 @@ const Editor = {
     const lock = $("#ed-lock");
     lock.textContent = ro ? "只读" : "你持有编辑锁";
     lock.className = "badge " + (ro ? "other" : "mine");
-    ["#btn-save", "#btn-split", "#btn-delete-boundary", "#btn-alt"].forEach((s) => { $(s).disabled = ro; });
+    ["#btn-save", "#btn-split", "#btn-delete-boundary"].forEach((s) => { $(s).disabled = ro; });
     this.renderSegments();
   },
 
@@ -459,25 +426,14 @@ const Editor = {
     return idx;
   },
 
-  // 建议的下一步：下一个步骤号的第一个选项（二选一的话标注员再按 A 切换）
-  nextSubtaskId(id) {
-    const sub = SUB_BY_ID.get(id);
-    if (!sub) return null;
-    const next = STAGES[sub.stage + 1];
-    return next ? next[0] : null;
-  },
-
-  // 把当前帧所在段切换成同组的另一个选项
-  cycleAlternative() {
+  // 数字键：把当前帧所在段设成对应 id 的子任务
+  setCurrentSubtask(id) {
     if (this.readonly) return;
-    const i = this.segIndexAt(this.frame);
-    const sub = SUB_BY_ID.get(this.segments[i].subtask_id);
-    if (!sub || sub.alts.length < 2) {
-      this.setMsg("这一步没有可替换的选项", "error");
+    if (!SUB_BY_ID.has(id)) {
+      this.setMsg(`没有 id 为 ${id} 的子任务`, "error");
       return;
     }
-    const k = sub.alts.indexOf(sub.id);
-    this.segments[i].subtask_id = sub.alts[(k + 1) % sub.alts.length];
+    this.segments[this.segIndexAt(this.frame)].subtask_id = id;
     this.markDirty();
   },
 
@@ -489,8 +445,8 @@ const Editor = {
       this.setMsg("当前帧已经是边界", "error");
       return;
     }
-    const suggested = this.nextSubtaskId(this.segments[i].subtask_id);
-    this.segments.splice(i + 1, 0, { start: f, subtask_id: suggested });
+    // 新段不预填，由标注人自己选（下拉框或数字键）
+    this.segments.splice(i + 1, 0, { start: f, subtask_id: null });
     this.selectedBoundary = i + 1;
     this.markDirty();
   },
@@ -557,18 +513,8 @@ const Editor = {
       if (this.segEnd(i) - s.start < minFrames) {
         out.push({ level: "warn", text: `第 ${i + 1} 段不足 1 秒，确认不是误操作` });
       }
-      if (i > 0) {
-        const a = SUB_BY_ID.get(this.segments[i - 1].subtask_id);
-        const b = SUB_BY_ID.get(s.subtask_id);
-        if (a && b && a.id === b.id) {
-          out.push({ level: "warn", text: `第 ${i} 段和第 ${i + 1} 段是同一个子任务，保存后会合并成一段` });
-        } else if (a && b && a.stage === b.stage) {
-          out.push({ level: "warn", text: `第 ${i}、${i + 1} 段是同一步的两个选项（${stepNo(a.id)} 和 ${stepNo(b.id)}），确认无误` });
-        } else if (a && b && b.stage < a.stage) {
-          out.push({ level: "warn", text: `第 ${i + 1} 段的步骤比上一段靠前（回退）。如果是失败重做请确认无误` });
-        } else if (a && b && b.stage > a.stage + 1) {
-          out.push({ level: "warn", text: `第 ${i} → ${i + 1} 段跳过了中间的步骤` });
-        }
+      if (i > 0 && s.subtask_id !== null && s.subtask_id === this.segments[i - 1].subtask_id) {
+        out.push({ level: "warn", text: `第 ${i} 段和第 ${i + 1} 段是同一个子任务，保存后会合并成一段` });
       }
     });
     return out;
@@ -629,9 +575,13 @@ const Editor = {
       case "ArrowLeft": e.preventDefault(); this.step(e.shiftKey ? -big : -1); break;
       case "ArrowRight": e.preventDefault(); this.step(e.shiftKey ? big : 1); break;
       case "b": case "B": e.preventDefault(); this.split(); break;
-      case "a": case "A": e.preventDefault(); this.cycleAlternative(); break;
       case "Delete": case "Backspace": e.preventDefault(); this.deleteBoundary(); break;
-      default: break;
+      default:
+        if (/^[0-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          this.setCurrentSubtask(parseInt(e.key, 10));
+        }
+        break;
     }
   },
 
@@ -664,7 +614,7 @@ const Editor = {
       const sub = SUB_BY_ID.get(s.subtask_id);
       html.push(
         `<div class="tl-seg${unlabeled ? " unlabeled" : ""}" data-seg="${i}" style="${style}" ` +
-        `title="${escapeHtml(subLabel(s.subtask_id))}">${sub ? stepNo(sub.id) : "?"}</div>`
+        `title="${escapeHtml(subLabel(s.subtask_id))}">${sub ? sub.id : "?"}</div>`
       );
       if (i > 0) {
         html.push(
@@ -741,14 +691,11 @@ async function main() {
   await askUser();
   $("#user-btn").addEventListener("click", () => askUser(true));
   META = await api("/api/meta");
-  STAGES = indexSubtasks(META.subtasks);
+  META.subtasks.forEach((s, order) => SUB_BY_ID.set(s.id, { ...s, order }));
   $("#goal").textContent = META.goal ? `目标：${META.goal}` : "";
   $("#subtask-ref").innerHTML = META.subtasks
-    .map((s) => {
-      const alt = SUB_BY_ID.get(s.id).alts.length > 1 ? '<span class="alt-tag">二选一</span>' : "";
-      return `<li><b>${stepNo(s.id)}.</b> ${alt}<b>${escapeHtml(s.text)}</b><br>` +
-        `<span class="end-state">结束状态：${escapeHtml(s.end_state || "—")}</span></li>`;
-    })
+    .map((s) => `<li><b>${s.id}. ${escapeHtml(s.text)}</b><br>` +
+      `<span class="end-state">结束状态：${escapeHtml(s.end_state || "—")}</span></li>`)
     .join("");
 
   List.init();

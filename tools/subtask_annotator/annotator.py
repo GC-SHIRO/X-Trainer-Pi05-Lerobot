@@ -58,8 +58,6 @@ class Subtask:
     id: int
     text: str
     end_state: str
-    # 同一个 group 的子任务是同一步的不同做法（二选一），在清单里必须相邻
-    group: str | None = None
 
 
 def load_subtasks(path: Path) -> tuple[str, list[Subtask]]:
@@ -85,19 +83,7 @@ def load_subtasks(path: Path) -> tuple[str, list[Subtask]]:
             raise SystemExit(f"{path}: 子任务 text 重复: {text!r}")
         seen_ids.add(sid)
         seen_texts.add(text)
-        group = item.get("group")
-        group = str(group).strip() if group not in (None, "") else None
-        subtasks.append(Subtask(sid, text, str(item.get("end_state", "")), group))
-    # 同组必须相邻：网页把一组当成同一步
-    closed: set[str] = set()
-    prev: str | None = None
-    for s in subtasks:
-        if s.group != prev:
-            if prev is not None:
-                closed.add(prev)
-            if s.group in closed:
-                raise SystemExit(f"{path}: group {s.group!r} 的子任务在清单里不相邻")
-            prev = s.group
+        subtasks.append(Subtask(sid, text, str(item.get("end_state", ""))))
     return goal, subtasks
 
 
@@ -397,9 +383,7 @@ class App:
             "goal": self.goal,
             "fps": self.ds.fps,
             "video_keys": self.ds.video_keys,
-            "subtasks": [
-                {"id": s.id, "text": s.text, "end_state": s.end_state, "group": s.group} for s in self.ds.subtasks
-            ],
+            "subtasks": [{"id": s.id, "text": s.text, "end_state": s.end_state} for s in self.ds.subtasks],
             "lock_ttl_s": self.locks.ttl_s,
         }
 

@@ -8,9 +8,8 @@
 # 规则：
 #   - id 唯一、不变（改了 id 已标注的数据就对不上了）
 #   - text 写进数据集作为 task 字符串，必须唯一，不要用下划线
-#   - 列表顺序 = 折纸的正常顺序（网页按这个顺序自动建议下一步，finalize 也按这个顺序重新编号）
-#   - group（可选）：同一个 group 的几条是同一步的不同做法，每条 episode 里一般只出现其中一个。
-#     同组的条目在列表里必须相邻。网页上显示为同一个步骤号加字母，如 6a / 6b，按 A 键切换。
+#   - 列表顺序只影响 finalize 后的编号；网页不自动建议，切分后由标注员自己选 id（数字键 0–9）
+#   - 本例：5/6 两只耳朵的先后顺序因 episode 而异；7/8 是同一步的两种做法，每条 episode 只出现其一
 #   - end_state 写这一步结束时画面上能看到的状态，是标注边界的依据
 #   - 开始标注后不要删改已有条目，只能在末尾追加（追加后重新跑 init）
 
@@ -33,18 +32,14 @@ subtasks:
     text: "fold the box. step: 将箱子按开口朝前摆在桌面标记有方框处"
     end_state: "箱子被按开口朝前的方向摆在了有方框处"
   - id: 5
-    group: ear
     text: "fold the box. step: 左手顶住防歪，右手将右耳夹住松开，压下右侧耳"
     end_state: "盒上方右耳被压下"
   - id: 6
-    group: ear
     text: "fold the box. step: 右手顶住防歪，左手将左耳夹住松开，压下左侧耳"
     end_state: "盒上方左耳被压下"
   - id: 7
-    group: lid
     text: "fold the box. step: 右手压盖子，左手压舌，将盖子盖上"
     end_state: "盒子被完整折叠"
   - id: 8
-    group: lid
     text: "fold the box. step: 左手压盖子，右手压舌，将盖子盖上"
     end_state: "盒子被完整折叠"

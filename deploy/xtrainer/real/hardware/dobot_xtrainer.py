@@ -14,7 +14,7 @@ import numpy as np
 DEFAULT_DASHBOARD_PORT = 29999
 DEFAULT_MOTION_PORT = 30003
 DEFAULT_TIMEOUT_S = 5.0
-DEFAULT_CONTROL_HZ = 33.0
+DEFAULT_CONTROL_HZ = 21.0  # 与采集频率一致（原始数据实测约 21 Hz）
 DEFAULT_SERVO_J_TIME_S = 1.0 / DEFAULT_CONTROL_HZ
 DEFAULT_SERVO_GAIN = 500
 _FLOAT_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
