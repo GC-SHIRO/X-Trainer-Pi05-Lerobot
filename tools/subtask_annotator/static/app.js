@@ -8,7 +8,8 @@ const $ = (sel) => document.querySelector(sel);
 const HEARTBEAT_MS = 60 * 1000;
 
 let META = null; // /api/meta
-let SUB_BY_ID = new Map(); // subtask id -> {id, text, end_state, order}
+let SUB_BY_ID = new Map(); // subtask id -> {id, text, end_state, group, order, stage, variant, alts}
+let STAGES = []; // stage -> [subtask id, ...]（同组二选一的在同一个 stage 里）
 
 function getUser() {
   return localStorage.getItem("annotator.user") || "";
@@ -69,9 +70,36 @@ function subColor(id) {
   return `hsl(${hue.toFixed(0)}, 55%, 45%)`;
 }
 
+// 步骤号：同组（二选一）的子任务共用一个步骤号，加 a/b/c 区分，如 6a、6b
+function stepNo(id) {
+  const sub = SUB_BY_ID.get(id);
+  return sub ? `${sub.stage + 1}${sub.variant}` : "?";
+}
+
 function subLabel(id) {
   const sub = SUB_BY_ID.get(id);
-  return sub ? `${sub.order + 1}. ${sub.text}` : "（未选择）";
+  return sub ? `${stepNo(id)}. ${sub.text}` : "（未选择）";
+}
+
+// 给每个子任务算 order（清单位置）、stage（第几步）、variant（组内字母）、alts（同组其他 id）
+function indexSubtasks(subtasks) {
+  let stage = -1;
+  let prevGroup = null;
+  const byStage = [];
+  subtasks.forEach((s, order) => {
+    if (!s.group || s.group !== prevGroup) stage++;
+    prevGroup = s.group || null;
+    (byStage[stage] = byStage[stage] || []).push(s.id);
+    SUB_BY_ID.set(s.id, { ...s, order, stage });
+  });
+  byStage.forEach((ids) => {
+    ids.forEach((id, k) => {
+      const sub = SUB_BY_ID.get(id);
+      sub.variant = ids.length > 1 ? "abcdefgh"[k] : "";
+      sub.alts = ids;
+    });
+  });
+  return byStage;
 }
 
 // ============================================================================
@@ -193,6 +221,7 @@ const Editor = {
     });
     $("#btn-split").addEventListener("click", () => this.split());
     $("#btn-delete-boundary").addEventListener("click", () => this.deleteBoundary());
+    $("#btn-alt").addEventListener("click", () => this.cycleAlternative());
     $("#btn-save").addEventListener("click", () => this.save());
 
     const tl = $("#timeline");
@@ -310,7 +339,7 @@ const Editor = {
     const lock = $("#ed-lock");
     lock.textContent = ro ? "只读" : "你持有编辑锁";
     lock.className = "badge " + (ro ? "other" : "mine");
-    ["#btn-save", "#btn-split", "#btn-delete-boundary"].forEach((s) => { $(s).disabled = ro; });
+    ["#btn-save", "#btn-split", "#btn-delete-boundary", "#btn-alt"].forEach((s) => { $(s).disabled = ro; });
     this.renderSegments();
   },
 
@@ -430,11 +459,26 @@ const Editor = {
     return idx;
   },
 
+  // 建议的下一步：下一个步骤号的第一个选项（二选一的话标注员再按 A 切换）
   nextSubtaskId(id) {
     const sub = SUB_BY_ID.get(id);
     if (!sub) return null;
-    const next = META.subtasks[sub.order + 1];
-    return next ? next.id : null;
+    const next = STAGES[sub.stage + 1];
+    return next ? next[0] : null;
+  },
+
+  // 把当前帧所在段切换成同组的另一个选项
+  cycleAlternative() {
+    if (this.readonly) return;
+    const i = this.segIndexAt(this.frame);
+    const sub = SUB_BY_ID.get(this.segments[i].subtask_id);
+    if (!sub || sub.alts.length < 2) {
+      this.setMsg("这一步没有可替换的选项", "error");
+      return;
+    }
+    const k = sub.alts.indexOf(sub.id);
+    this.segments[i].subtask_id = sub.alts[(k + 1) % sub.alts.length];
+    this.markDirty();
   },
 
   split() {
@@ -516,12 +560,14 @@ const Editor = {
       if (i > 0) {
         const a = SUB_BY_ID.get(this.segments[i - 1].subtask_id);
         const b = SUB_BY_ID.get(s.subtask_id);
-        if (a && b && b.order === a.order) {
+        if (a && b && a.id === b.id) {
           out.push({ level: "warn", text: `第 ${i} 段和第 ${i + 1} 段是同一个子任务，保存后会合并成一段` });
-        } else if (a && b && b.order < a.order) {
-          out.push({ level: "warn", text: `第 ${i + 1} 段的子任务比上一段靠前（回退）。如果是失败重做请确认无误` });
-        } else if (a && b && b.order > a.order + 1) {
-          out.push({ level: "warn", text: `第 ${i} → ${i + 1} 段跳过了中间的子任务` });
+        } else if (a && b && a.stage === b.stage) {
+          out.push({ level: "warn", text: `第 ${i}、${i + 1} 段是同一步的两个选项（${stepNo(a.id)} 和 ${stepNo(b.id)}），确认无误` });
+        } else if (a && b && b.stage < a.stage) {
+          out.push({ level: "warn", text: `第 ${i + 1} 段的步骤比上一段靠前（回退）。如果是失败重做请确认无误` });
+        } else if (a && b && b.stage > a.stage + 1) {
+          out.push({ level: "warn", text: `第 ${i} → ${i + 1} 段跳过了中间的步骤` });
         }
       }
     });
@@ -583,6 +629,7 @@ const Editor = {
       case "ArrowLeft": e.preventDefault(); this.step(e.shiftKey ? -big : -1); break;
       case "ArrowRight": e.preventDefault(); this.step(e.shiftKey ? big : 1); break;
       case "b": case "B": e.preventDefault(); this.split(); break;
+      case "a": case "A": e.preventDefault(); this.cycleAlternative(); break;
       case "Delete": case "Backspace": e.preventDefault(); this.deleteBoundary(); break;
       default: break;
     }
@@ -617,7 +664,7 @@ const Editor = {
       const sub = SUB_BY_ID.get(s.subtask_id);
       html.push(
         `<div class="tl-seg${unlabeled ? " unlabeled" : ""}" data-seg="${i}" style="${style}" ` +
-        `title="${escapeHtml(subLabel(s.subtask_id))}">${sub ? sub.order + 1 : "?"}</div>`
+        `title="${escapeHtml(subLabel(s.subtask_id))}">${sub ? stepNo(sub.id) : "?"}</div>`
       );
       if (i > 0) {
         html.push(
@@ -694,10 +741,14 @@ async function main() {
   await askUser();
   $("#user-btn").addEventListener("click", () => askUser(true));
   META = await api("/api/meta");
-  META.subtasks.forEach((s, order) => SUB_BY_ID.set(s.id, { ...s, order }));
+  STAGES = indexSubtasks(META.subtasks);
   $("#goal").textContent = META.goal ? `目标：${META.goal}` : "";
   $("#subtask-ref").innerHTML = META.subtasks
-    .map((s) => `<li><b>${escapeHtml(s.text)}</b><br><span class="end-state">结束状态：${escapeHtml(s.end_state || "—")}</span></li>`)
+    .map((s) => {
+      const alt = SUB_BY_ID.get(s.id).alts.length > 1 ? '<span class="alt-tag">二选一</span>' : "";
+      return `<li><b>${stepNo(s.id)}.</b> ${alt}<b>${escapeHtml(s.text)}</b><br>` +
+        `<span class="end-state">结束状态：${escapeHtml(s.end_state || "—")}</span></li>`;
+    })
     .join("");
 
   List.init();

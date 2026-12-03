@@ -86,6 +86,7 @@
         <div class="actions">
           <button id="btn-split" title="B">在当前帧切分 (B)</button>
           <button id="btn-delete-boundary" title="Delete">删除选中边界 (Del)</button>
+          <button id="btn-alt" title="A">切换二选一 (A)</button>
           <span class="muted">拖动时间轴上的竖线可以移动边界；点击竖线选中它。</span>
         </div>
 
@@ -107,7 +108,8 @@
           <ul>
             <li>空格：播放 / 暂停</li>
             <li>← / →：前后 1 帧；Shift + ← / →：前后 1 秒</li>
-            <li>B：在当前帧切分</li>
+            <li>B：在当前帧切分（新段自动填成下一步）</li>
+            <li>A：当前段切换成同一步的另一个选项（二选一）</li>
             <li>Delete：删除选中的边界（与前一段合并）</li>
             <li>Ctrl + S：保存</li>
           </ul>
