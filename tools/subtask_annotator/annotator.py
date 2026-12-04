@@ -6,10 +6,12 @@
     serve     启动标注网站
     verify    检查数据集一致性，统计标注进度
     finalize  全部标完后：删掉原始 task，子任务重新编号为 0..N-1
+    preview   生成低码率预览视频（远程访问时减少带宽），serve 加 --preview-dir 使用
 
 除数据集本身外不保存任何东西：
     - 标注结果 = 每帧的 task_index（data/**/*.parquet）+ meta/episodes 里的 tasks 列表
     - 编辑锁只在服务进程内存里，重启即清空
+    - 预览视频（可选）放在数据集之外的单独目录，只用于网页播放，可随时删掉重建
 
 依赖：pyarrow、pandas、PyYAML（lerobot 环境里都有）。兼容 Python 3.10+。
 只能在数据集的【副本】上运行。
@@ -22,8 +24,10 @@ import json
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -369,9 +373,10 @@ class LockTable:
 
 
 class App:
-    def __init__(self, dataset: Dataset, goal: str):
+    def __init__(self, dataset: Dataset, goal: str, preview_dir: Path | None = None):
         self.ds = dataset
         self.goal = goal
+        self.preview_dir = preview_dir
         self.locks = LockTable()
         self.write_lock = threading.Lock()  # 所有写操作串行：多条 episode 可能共用一个 parquet 文件
         self.status_lock = threading.Lock()
@@ -547,6 +552,8 @@ def make_handler(app: App):
             if rel not in app.video_files:
                 return self._error(404, "video not found")
             file = app.ds.root / rel
+            if app.preview_dir is not None and (app.preview_dir / rel).is_file():
+                file = app.preview_dir / rel  # 预览版：帧数和时间戳与原视频一致
             size = file.stat().st_size
             start, end = 0, size - 1
             status = HTTPStatus.OK
@@ -619,10 +626,14 @@ def cmd_init(args) -> None:
 def cmd_serve(args) -> None:
     goal, subtasks = load_subtasks(Path(args.subtasks))
     ds = Dataset(Path(args.root), subtasks)
-    app = App(ds, goal)
+    preview_dir = Path(args.preview_dir).expanduser() if args.preview_dir else None
+    app = App(ds, goal, preview_dir)
     done = sum(1 for d, _ in app.status.values() if d)
     print(f"数据集: {ds.root}")
     print(f"episodes: {len(ds.episodes)}（已完成 {done}），相机: {ds.video_keys}，fps: {ds.fps}")
+    if preview_dir is not None:
+        have = sum((preview_dir / rel).is_file() for rel in app.video_files)
+        print(f"预览视频: {preview_dir}（{have}/{len(app.video_files)} 个可用，缺的用原视频）")
     server = ThreadingHTTPServer((args.host, args.port), make_handler(app))
     server.daemon_threads = True
     print(f"标注网站: http://{args.host}:{args.port}  （局域网内用本机 IP 访问）")
@@ -718,6 +729,68 @@ def cmd_finalize(args) -> None:
     print("下一步：清掉 HF datasets 缓存，再用 LeRobotDataset 加载抽帧检查 item['task']（见 README）。")
 
 
+def _packet_pts(path: Path) -> list[int]:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts", "-of", "csv=p=0", str(path)],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    return sorted(int(x.strip(",")) for x in out.split() if x.strip(","))
+
+
+def _timescale(path: Path) -> int:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=time_base", "-of", "csv=p=0", str(path)],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    num, den = out.split("/")
+    assert num == "1", out
+    return int(den)
+
+
+def _make_preview(src: Path, dst: Path, height: int, crf: int, gop: int) -> str:
+    """转码一个视频为低码率预览版；帧数和每帧时间戳必须与原视频完全一致，否则不落盘。"""
+    ts = _timescale(src)
+    tmp = dst.with_name(dst.name + ".tmp")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(src), "-an", "-vf", f"scale=-2:{height}",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-g", str(gop), "-bf", "0",
+         "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-video_track_timescale", str(ts),
+         "-movflags", "+faststart", "-f", "mp4", "-y", str(tmp)],
+        check=True, capture_output=True, text=True,
+    )
+    if _packet_pts(tmp) != _packet_pts(src):
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"{src}: 预览视频的时间戳与原视频不一致")
+    os.replace(tmp, dst)
+    return f"{src.stat().st_size / 1e6:.0f}MB -> {dst.stat().st_size / 1e6:.1f}MB"
+
+
+def cmd_preview(args) -> None:
+    root = Path(args.root)
+    out = Path(args.out).expanduser().resolve()
+    if out == root.resolve() or root.resolve() in out.parents:
+        raise SystemExit("--out 不能放在数据集目录里面")
+    _, subtasks = load_subtasks(Path(args.subtasks))
+    ds = Dataset(root, subtasks)
+    rels = sorted(ds.video_files())
+    todo = [r for r in rels if args.force or not (out / r).is_file()]
+    print(f"{len(rels)} 个视频，需要生成 {len(todo)} 个 -> {out}（{args.height}p, crf {args.crf}, gop {args.gop}）")
+
+    def one(rel: str) -> str:
+        return f"{rel}: " + _make_preview(ds.root / rel, out / rel, args.height, args.crf, args.gop)
+
+    failed = 0
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for i, fut in enumerate([pool.submit(one, r) for r in todo], 1):
+            try:
+                print(f"[{i}/{len(todo)}] {fut.result()}", flush=True)
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                print(f"[{i}/{len(todo)}] 失败: {e}", flush=True)
+    print(f"完成，失败 {failed} 个。启动时加 --preview-dir {out}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", required=True, help="数据集副本的根目录（含 meta/、data/、videos/）")
@@ -728,14 +801,24 @@ def main() -> None:
     p_serve = sub.add_parser("serve", help="启动标注网站")
     p_serve.add_argument("--host", default="0.0.0.0")
     p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--preview-dir", help="预览视频目录（preview 子命令生成）；有预览版就发预览版")
     sub.add_parser("verify", help="检查一致性和标注进度")
     p_fin = sub.add_parser("finalize", help="删掉原始 task，子任务重新编号")
     p_fin.add_argument("--yes", action="store_true", help="确认执行（不加则只打印计划）")
+    p_pre = sub.add_parser("preview", help="生成低码率预览视频（不改数据集）")
+    p_pre.add_argument("--out", required=True, help="输出目录，必须在数据集目录之外")
+    p_pre.add_argument("--height", type=int, default=360)
+    p_pre.add_argument("--crf", type=int, default=28)
+    p_pre.add_argument("--gop", type=int, default=10, help="关键帧间隔（帧），越小跳转越快、文件越大")
+    p_pre.add_argument("--workers", type=int, default=8)
+    p_pre.add_argument("--force", action="store_true", help="已存在的也重新生成")
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
-    {"init": cmd_init, "serve": cmd_serve, "verify": cmd_verify, "finalize": cmd_finalize}[args.cmd](args)
+    cmds = {"init": cmd_init, "serve": cmd_serve, "verify": cmd_verify, "finalize": cmd_finalize,
+            "preview": cmd_preview}
+    cmds[args.cmd](args)
 
 
 if __name__ == "__main__":

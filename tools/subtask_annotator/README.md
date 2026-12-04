@@ -32,6 +32,11 @@ python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB init
 # 3. 启动网站，组员用 http://192.168.20.118:8765 访问（建议在 tmux 里跑）
 python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB serve --host 0.0.0.0 --port 8765
 
+# 3b. 远程访问（经公网服务器转发）带宽不够时：先生成低码率预览视频，再带 --preview-dir 启动
+#     预览版放在数据集外面，帧数和每帧时间戳与原视频逐一校验一致；默认 360p / crf 28，体积约原来的 1/15
+python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB preview --out ~/dataset/Box_280_preview
+python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB serve --port 8765 --preview-dir ~/dataset/Box_280_preview
+
 # 4. 随时查看进度、检查一致性
 python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB verify
 
