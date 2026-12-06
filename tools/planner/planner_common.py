@@ -1,0 +1,237 @@
+"""Shared pieces of the fold-box planner tools: settings, dataset access, frame decoding.
+
+Run directly to print what the settings resolve to (system prompt, instructions, deploy flags):
+
+    python tools/planner/planner_common.py [--prompt tools/planner/planner_prompt.yaml]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+import av
+import numpy as np
+import pandas as pd
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_PROMPT = REPO_ROOT / "tools" / "planner" / "planner_prompt.yaml"
+DONE = "done"
+
+
+@dataclass
+class Settings:
+    goal: str
+    instructions: list[str]
+    end_states: dict[str, str]
+    robot_type: str
+    camera_key: str
+    history: int
+    interval_s: float
+    latency_s: tuple[float, float]
+    temperature: float
+    max_new_tokens: int
+    chat_template_kwargs: dict
+    system_prompt: str
+
+    def to_json(self) -> dict:
+        return {k: (list(v) if isinstance(v, tuple) else v) for k, v in self.__dict__.items()}
+
+
+def load_settings(path: str | Path = DEFAULT_PROMPT) -> Settings:
+    cfg = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    sub = yaml.safe_load((REPO_ROOT / cfg["subtasks"]).read_text(encoding="utf-8"))
+    by_id = {int(s["id"]): s for s in sub["subtasks"]}
+    chosen = [by_id[i] for i in cfg["subtask_ids"]]
+    instructions = [s["text"] for s in chosen]
+    end_states = {s["text"]: s["end_state"] for s in chosen}
+    steps = "\n".join(
+        f"{n}. {s['text']}\n   finished: {s['end_state']}" for n, s in enumerate(chosen, start=1)
+    )
+    system_prompt = f"{cfg['system_prompt_header'].strip()}\n{steps}\n{cfg['system_prompt_footer'].strip()}"
+    return Settings(
+        goal=sub["goal"],
+        instructions=instructions,
+        end_states=end_states,
+        robot_type=cfg["robot_type"],
+        camera_key=cfg["camera_key"],
+        history=int(cfg["history"]),
+        interval_s=float(cfg["interval_s"]),
+        latency_s=tuple(float(x) for x in cfg["latency_s"]),
+        temperature=float(cfg["temperature"]),
+        max_new_tokens=int(cfg["max_new_tokens"]),
+        chat_template_kwargs=dict(cfg.get("chat_template_kwargs") or {}),
+        system_prompt=system_prompt,
+    )
+
+
+def make_planner(settings: Settings, *, api_base: str = "http://localhost:8000/v1", model_id: str = "planner",
+                 client=None, log_path: str | None = None):
+    """The deployment planner (``VlmPlanner``) configured from the settings.
+
+    ``client=None`` builds the real OpenAI client; pass any object to only render prompts.
+    """
+    from lerobot.rollout.planner import PlannerConfig, VlmPlanner
+
+    cfg = PlannerConfig(
+        backend="openai",
+        model_id=model_id,
+        api_base=api_base,
+        auto_serve=False,
+        request_timeout_s=60.0,
+        request_max_retries=0,
+        max_new_tokens=settings.max_new_tokens,
+        temperature=settings.temperature,
+        camera_key=settings.camera_key,
+        chat_template_kwargs=settings.chat_template_kwargs or None,
+        system_prompt=settings.system_prompt,
+        instructions=list(settings.instructions),
+        history=settings.history,
+        log_path=log_path,
+    )
+    return VlmPlanner(cfg, settings.robot_type, None, client=client)
+
+
+def subtask_query(goal: str, history: tuple = ()):
+    from lerobot.inference import PolicyQuery, QueryKind
+
+    return PolicyQuery(kind=QueryKind.NEXT_SUBTASK, text=goal, history=history)
+
+
+def set_assessments(planner, assessments: list[dict]) -> None:
+    """Replace the planner's remembered assessments ({"scene", "verdict"}, oldest first)."""
+    planner._assessments = deque(assessments, maxlen=planner.config.history)
+
+
+# ── dataset ────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class Episode:
+    index: int
+    length: int
+    labels: list[str]  # task text per frame
+    video_path: Path
+    from_ts: float
+
+
+@dataclass
+class DatasetIndex:
+    root: Path
+    fps: float
+    episodes: dict[int, Episode]
+
+
+def load_dataset(root: str | Path, camera_key: str) -> DatasetIndex:
+    root = Path(root)
+    info = json.loads((root / "meta" / "info.json").read_text())
+    fps = float(info["fps"])
+    tasks = pd.read_parquet(root / "meta" / "tasks.parquet")
+    task_text = {int(row["task_index"]): str(text) for text, row in tasks.iterrows()}
+    eps = pd.concat(
+        [pd.read_parquet(p) for p in sorted((root / "meta" / "episodes").glob("*/*.parquet"))], ignore_index=True
+    )
+    data = pd.concat(
+        [
+            pd.read_parquet(p, columns=["episode_index", "frame_index", "task_index"])
+            for p in sorted((root / "data").glob("*/*.parquet"))
+        ],
+        ignore_index=True,
+    ).sort_values(["episode_index", "frame_index"])
+    groups = {int(e): g["task_index"].to_numpy() for e, g in data.groupby("episode_index")}
+    vk = f"videos/{camera_key}"
+    episodes = {}
+    for r in eps.to_dict("records"):
+        e = int(r["episode_index"])
+        length = int(r["length"])
+        task_idx = groups[e]
+        if len(task_idx) != length:
+            raise ValueError(f"episode {e}: {len(task_idx)} data rows but length {length}")
+        video = root / info["video_path"].format(
+            video_key=camera_key, chunk_index=int(r[f"{vk}/chunk_index"]), file_index=int(r[f"{vk}/file_index"])
+        )
+        episodes[e] = Episode(
+            index=e,
+            length=length,
+            labels=[task_text[int(t)] for t in task_idx],
+            video_path=video,
+            from_ts=float(r[f"{vk}/from_timestamp"]),
+        )
+    return DatasetIndex(root=root, fps=fps, episodes=episodes)
+
+
+class EpisodeVideo:
+    """Forward-only frame access for one episode inside a concatenated LeRobot mp4."""
+
+    def __init__(self, ep: Episode, fps: float):
+        self.ep = ep
+        self.fps = fps
+        self.container = av.open(str(ep.video_path))
+        self.stream = self.container.streams.video[0]
+        self.stream.thread_type = "AUTO"
+        self.tb = self.stream.time_base
+        self.container.seek(max(0, int(ep.from_ts / self.tb)), stream=self.stream, backward=True)
+        self._frames = self.container.decode(self.stream)
+        self._idx = -1
+        self._frame = None
+
+    def get(self, idx: int) -> np.ndarray:
+        """RGB HxWx3 uint8 of episode frame ``idx``; indices must not decrease between calls."""
+        if idx < self._idx:
+            raise ValueError(f"frames must be read in order ({idx} < {self._idx})")
+        while self._idx < idx:
+            try:
+                frame = next(self._frames)
+            except StopIteration:
+                raise ValueError(f"episode {self.ep.index}: video ended before frame {idx}") from None
+            i = round((float(frame.pts * self.tb) - self.ep.from_ts) * self.fps)
+            if i < 0:
+                continue
+            self._idx, self._frame = i, frame
+        if self._idx != idx:
+            raise ValueError(f"episode {self.ep.index}: frame {idx} missing in video (next is {self._idx})")
+        return self._frame.to_ndarray(format="rgb24")
+
+    def close(self) -> None:
+        self.container.close()
+
+
+def deploy_flags(settings: Settings, api_base: str, model_id: str = "planner") -> list[str]:
+    return [
+        f"--autosteer_interval_s={settings.interval_s}",
+        f"--planner.api_base={api_base}",
+        f"--planner.model_id={model_id}",
+        "--planner.auto_serve=false",
+        f"--planner.history={settings.history}",
+        f"--planner.camera_key={settings.camera_key}",
+        f"--planner.temperature={settings.temperature}",
+        f"--planner.max_new_tokens={settings.max_new_tokens}",
+        f"--planner.chat_template_kwargs='{json.dumps(settings.chat_template_kwargs)}'",
+        f"--planner.instructions='{json.dumps(settings.instructions, ensure_ascii=False)}'",
+        f"--planner.system_prompt='{settings.system_prompt}'",
+    ]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--prompt", default=str(DEFAULT_PROMPT))
+    ap.add_argument("--api-base", default="http://192.168.20.20:8000/v1")
+    args = ap.parse_args()
+    s = load_settings(args.prompt)
+    print("goal:", s.goal)
+    print("robot_type:", s.robot_type, "| camera:", s.camera_key, "| history:", s.history,
+          "| interval_s:", s.interval_s)
+    print("\n── system prompt ──\n" + s.system_prompt)
+    print("\n── instructions ──")
+    for i, t in enumerate(s.instructions):
+        print(f"{i}: {t}")
+    print("\n── deploy flags ──")
+    print(" \\\n  ".join(deploy_flags(s, args.api_base)))
+
+
+if __name__ == "__main__":
+    main()
