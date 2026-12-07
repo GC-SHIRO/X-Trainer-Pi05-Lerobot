@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
-import av
 import numpy as np
 import pandas as pd
 import yaml
@@ -70,7 +70,7 @@ def load_settings(path: str | Path = DEFAULT_PROMPT) -> Settings:
 
 
 def make_planner(settings: Settings, *, api_base: str = "http://localhost:8000/v1", model_id: str = "planner",
-                 client=None, log_path: str | None = None):
+                 client=None, log_path: str | None = None, request_timeout_s: float = 60.0):
     """The deployment planner (``VlmPlanner``) configured from the settings.
 
     ``client=None`` builds the real OpenAI client; pass any object to only render prompts.
@@ -82,7 +82,7 @@ def make_planner(settings: Settings, *, api_base: str = "http://localhost:8000/v
         model_id=model_id,
         api_base=api_base,
         auto_serve=False,
-        request_timeout_s=60.0,
+        request_timeout_s=request_timeout_s,
         request_max_retries=0,
         max_new_tokens=settings.max_new_tokens,
         temperature=settings.temperature,
@@ -105,6 +105,78 @@ def subtask_query(goal: str, history: tuple = ()):
 def set_assessments(planner, assessments: list[dict]) -> None:
     """Replace the planner's remembered assessments ({"scene", "verdict"}, oldest first)."""
     planner._assessments = deque(assessments, maxlen=planner.config.history)
+
+
+# ── closed loop (shared by eval_planner.py and run_real_planner.py) ──────────
+
+
+@dataclass
+class PlannerStep:
+    """One planner query. ``kind`` is switch | hold | done | error."""
+
+    kind: str
+    task_before: str
+    task: str
+    reply: object  # the raw JSON reply, or None
+    latency_s: float
+    error: str | None = None
+    epoch: int = 0  # PlannerSession.epoch when the query started
+
+
+class PlannerSession:
+    """The autosteer loop around a ``VlmPlanner``: current instruction plus (obs, applied command) history.
+
+    ``query`` asks the planner; ``apply`` adopts the result, ``discard`` drops it. They are split so a
+    live caller can drop a reply that arrives after the operator has stepped in. ``epoch`` changes on
+    every reset, so a reply from before a reset is never applied.
+    """
+
+    def __init__(self, planner, settings: Settings, goal: str | None = None):
+        self.planner, self.settings = planner, settings
+        self.goal = goal or settings.goal
+        self.epoch = 0
+        self._raw: dict = {}
+        generate = planner.client.generate_json
+
+        def capture(*args, **kwargs):
+            result = generate(*args, **kwargs)
+            self._raw["reply"] = result[0] if result else None
+            return result
+
+        planner.client.generate_json = capture
+        self.reset()
+
+    def reset(self, task: str | None = None) -> None:
+        """Forget history and assessments; the current instruction becomes ``task`` (default: the goal)."""
+        self.epoch += 1
+        self.history: deque = deque(maxlen=self.settings.history)
+        self.planner._assessments.clear()
+        self.task = task or self.goal
+
+    def query(self, obs: dict) -> PlannerStep:
+        before, epoch = self.task, self.epoch
+        self._raw.clear()
+        started = time.perf_counter()
+        try:
+            reply = self.planner(obs, subtask_query(self.goal, tuple(self.history)), before)
+        except Exception as e:  # noqa: BLE001 - callers decide what an error means
+            return PlannerStep("error", before, before, self._raw.get("reply"), time.perf_counter() - started,
+                               f"{type(e).__name__}: {e}", epoch)
+        latency = time.perf_counter() - started
+        if reply.completed:
+            return PlannerStep("done", before, before, self._raw.get("reply"), latency, epoch=epoch)
+        kind = "switch" if reply.text != before else "hold"
+        return PlannerStep(kind, before, reply.text, self._raw.get("reply"), latency, epoch=epoch)
+
+    def apply(self, step: PlannerStep, obs: dict) -> None:
+        if step.epoch == self.epoch and step.kind in ("switch", "hold"):
+            self.task = step.task
+            self.history.append((obs, step.task))
+
+    def discard(self, step: PlannerStep) -> None:
+        """Drop a reply: also forget the assessment the planner stored for it, so later ones stay aligned."""
+        if step.epoch == self.epoch and step.kind != "error" and self.planner._assessments:
+            self.planner._assessments.pop()
 
 
 # ── dataset ────────────────────────────────────────────────────────────────
@@ -170,6 +242,8 @@ class EpisodeVideo:
     def __init__(self, ep: Episode, fps: float):
         self.ep = ep
         self.fps = fps
+        import av  # only the dataset tools decode video; the robot PC need not have PyAV
+
         self.container = av.open(str(ep.video_path))
         self.stream = self.container.streams.video[0]
         self.stream.thread_type = "AUTO"

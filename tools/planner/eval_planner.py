@@ -21,66 +21,47 @@ import argparse
 import json
 import statistics
 import sys
-import time
-from collections import Counter, deque
+from collections import Counter
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from planner_common import DEFAULT_PROMPT, DONE, EpisodeVideo, load_dataset, load_settings, make_planner, \
-    subtask_query  # noqa: E402
+from planner_common import DEFAULT_PROMPT, DONE, EpisodeVideo, PlannerSession, load_dataset, load_settings, \
+    make_planner  # noqa: E402
 
 COLORS = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948", "#b07aa1", "#ff9da7", "#9c755f"]
 
 
 def run_episode(planner, settings, ep, fps, max_queries: int | None = None, ignore_done: bool = False) -> list[dict]:
     video = EpisodeVideo(ep, fps)
-    raw = {}
     gen = planner.client.generate_json
-
-    def capture(*a, **k):
-        r = gen(*a, **k)
-        raw["reply"] = r[0] if r else None
-        return r
-
-    planner.client.generate_json = capture
-    planner._assessments.clear()
-    history: deque = deque(maxlen=settings.history)
-    task, t, recs = settings.goal, 0.0, []
+    session = PlannerSession(planner, settings)
+    t, recs = 0.0, []
     try:
         while True:
             f = round(t * fps)
             if f > ep.length - 1 or (max_queries and len(recs) >= max_queries):
                 break
             obs = {settings.camera_key: video.get(f)}
-            raw.clear()
-            started = time.perf_counter()
-            rec = {"t": round(t, 3), "frame": f, "label": ep.labels[f], "task_before": task}
-            try:
-                reply = planner(obs, subtask_query(settings.goal, tuple(history)), task)
-                err = None
-            except Exception as e:  # noqa: BLE001 - every failure is a data point here
-                reply, err = None, f"{type(e).__name__}: {e}"
-            lat = time.perf_counter() - started
-            rec.update(latency_s=round(lat, 3), raw=raw.get("reply"), error=err)
-            if err is None and reply.completed:
+            rec = {"t": round(t, 3), "frame": f, "label": ep.labels[f], "task_before": session.task}
+            step = session.query(obs)
+            rec.update(latency_s=round(step.latency_s, 3), raw=step.reply, error=step.error)
+            if step.kind == "done":
                 if not ignore_done:
                     rec.update(active=DONE, done=True)
                     recs.append(rec)
                     break
                 # Diagnostic mode: a "done" the engine would stop on is counted and treated as a hold.
-                rec.update(active=task, switched=False, done_ignored=True)
+                rec.update(active=session.task, switched=False, done_ignored=True)
                 recs.append(rec)
-                t += lat + settings.interval_s
+                t += step.latency_s + settings.interval_s
                 continue
-            if err is None:
-                task = reply.text
-                history.append((obs, task))
             # On an error the engine would stop autosteer; here the instruction is kept and the run goes on.
-            rec.update(active=task, switched=task != rec["task_before"])
+            session.apply(step, obs)
+            rec.update(active=session.task, switched=session.task != rec["task_before"])
             recs.append(rec)
-            t += lat + settings.interval_s
+            t += step.latency_s + settings.interval_s
     finally:
         planner.client.generate_json = gen
         video.close()

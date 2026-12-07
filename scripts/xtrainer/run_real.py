@@ -170,14 +170,19 @@ def _flip_vertical(image: np.ndarray) -> np.ndarray:
 def _flip_horizontal(image: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(image[:, ::-1])
 
+def policy_images(observation: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Camera images as the policy (and the training dataset) sees them."""
+    return {
+        "top": _flip_horizontal(_flip_vertical(_crop_top_image(observation[TOP_IMAGE_KEY]))),
+        "left_wrist": observation[LEFT_WRIST_IMAGE_KEY],
+        "right_wrist": observation[RIGHT_WRIST_IMAGE_KEY],
+    }
+
+
 def _policy_payload(observation: dict[str, Any]) -> dict[str, Any]:
     return {
         "state": observation[STATE_KEY],
-        "images": {
-            "top": _flip_horizontal(_flip_vertical(_crop_top_image(observation[TOP_IMAGE_KEY]))),
-            "left_wrist": observation[LEFT_WRIST_IMAGE_KEY],
-            "right_wrist": observation[RIGHT_WRIST_IMAGE_KEY],
-        },
+        "images": policy_images(observation),
         "task": observation[TASK_KEY],
     }
 
@@ -338,7 +343,11 @@ def build_environment(args: argparse.Namespace) -> XTrainerRealEnvironment:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run Pi05 on an X-trainer robot")
+    return build_parser().parse_args(argv)
+
+
+def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
+    parser = parser or argparse.ArgumentParser(description="Run Pi05 on an X-trainer robot")
     parser.add_argument("--host", required=True, help="Pi05 policy server address")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--task", default="pick up the object")
@@ -451,7 +460,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Gripper EMA weight in (0, 1]; --bin-gripper takes precedence")
     parser.add_argument("--gripper-ema-jump-threshold", type=float, default=0.4,
                         help="Gripper change above which EMA is bypassed, in normalized opening units")
-    return parser.parse_args(argv)
+    return parser
 
 
 def _validate_args(args: argparse.Namespace) -> None:

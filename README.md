@@ -17,6 +17,7 @@
 | 训练 | `scripts/xtrainer/train_pi05.py` | 数据元信息检查、微调与续训 |
 | 推理服务 | `scripts/xtrainer/serve_policy.py` | GPU 服务器加载微调检查点 |
 | 真机客户端 | `scripts/xtrainer/run_real.py` | 控制机读取观测、请求并执行动作 |
+| 真机 + 任务规划 | `scripts/xtrainer/run_real_planner.py` | VLM planner 选子任务，Pi05 执行；交互终端 |
 
 状态与动作都是 14 维：
 
@@ -66,7 +67,10 @@ conda activate xtrainer-pi05
 
 自定义环境名用 `--env-name NAME`；系统依赖已安装时用 `--skip-system-packages`。
 脚本会安装 FFmpeg、训练、Pi05、WebSocket、ModelScope、RealSense 和串口依赖，
+以及 planner 客户端所需的 `openai` 与 `prompt_toolkit`（见
+[deploy/xtrainer/real/requirements.txt](deploy/xtrainer/real/requirements.txt)），
 结束时检查依赖与关键导入。安装本身不下载模型。
+已有环境补装：`pip install -r deploy/xtrainer/real/requirements.txt`。
 
 本手册后续命令均在已激活的 Conda 环境、仓库根目录执行。
 该安装路线用 [tools/constraints-pi05.txt](tools/constraints-pi05.txt) 固定 Torch 配套版本；
@@ -458,6 +462,85 @@ IP、串口与相机参数由客户端命令行设置，服务端配置不控制
 可用 `--max-joint-delta`、`--max-gripper-delta` 等显式设置限制。
 实际执行前清空机械臂工作区并确认急停可用。
 
+### 10.1 带任务规划的交互运行（run_real_planner）
+
+`run_real_planner.py` 在 `run_real.py` 之上加一个 VLM planner 和交互终端：
+planner 每隔 `interval_s`（默认 1.5 s）看一次顶部相机，决定当前子任务；
+新指令替换 Pi05 下一次请求时的 task 文本，回答 `done` 时机械臂停在原地。
+planner 看到的图与 Pi05 一致（同样的裁剪和翻转）。planner 的训练与服务见
+[doc/planner_training.md](doc/planner_training.md)。
+
+前提：
+
+- planner 服务（vLLM，OpenAI 兼容接口）已启动，控制机能访问，例如 `http://192.168.20.20:8000/v1`；
+- Pi05 是用子任务文本（与 `tools/planner/planner_prompt.yaml` 里的指令逐字一致）训练的；
+- 依赖 `openai`、`prompt_toolkit` 已安装（见第 2 节）。
+
+建议分两步验证：
+
+```bash
+# 1) 只开相机和 planner，不连机械臂和 Pi05：人手折盒子，观察 planner 的判断和切换时机
+python scripts/xtrainer/run_real_planner.py --planner-only \
+  --planner-api-base http://192.168.20.20:8000/v1
+
+# 2) 真机：run_real.py 的参数全部照常使用
+python scripts/xtrainer/run_real_planner.py --execute \
+  --host 127.0.0.1 --port 8000 \
+  --planner-api-base http://192.168.20.20:8000/v1
+```
+
+启动后自动连接 Pi05、使能并移动到复位姿态（与 `run_real.py` 相同），然后等待命令。
+终端底部常驻状态栏和命令提示：
+
+| 命令 | 作用 |
+| --- | --- |
+| `g` | 开始 / 继续。新一轮先问 planner 第一个子任务，拿到后才启动 Pi05 |
+| `s` 或 Ctrl+C | 停止，机械臂停在当前位置，终端不退出 |
+| `r` | 复位到初始姿态并开始新一轮（复位过程不能打断，需要时用急停） |
+| `p` | 暂停 / 恢复 planner；暂停时 Pi05 继续执行当前子任务 |
+| `0`–`7` | 人工指定子任务，同时暂停 planner（`p` 恢复） |
+| `h` | 列出子任务 |
+| `v` | 显示 / 隐藏 Pi05 控制日志 |
+| `q` | 退出（空闲时连按两次 Ctrl+C 也退出） |
+
+每次 planner 回复都会显示：延迟、对上一步的判断（completed / in progress / failed）、
+画面描述，以及切换还是保持子任务。
+
+planner 参数：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--planner-api-base` | `http://192.168.20.20:8000/v1` | planner 服务地址 |
+| `--planner-model` | `planner` | vLLM 的 served model name |
+| `--planner-prompt` | `tools/planner/planner_prompt.yaml` | 提示词、指令表、间隔、历史长度 |
+| `--planner-timeout` | `10` | 单次请求超时（秒） |
+| `--planner-max-errors` | `3` | 连续出错多少次后停止机械臂；`0` 表示不停 |
+| `--planner-only` | 关 | 只开相机和 planner，不需要 `--host`、`--execute` |
+| `--planner-log` | 关 | 写日志文件（见下） |
+| `--planner-log-dir DIR` | — | 指定日志目录，同时开启 `--planner-log` |
+| `--plain` | 关 | 不用 prompt_toolkit，改用普通输入（无状态栏，回车显示状态） |
+
+`--max-steps` 在此脚本中默认 6000（21 Hz 下约 4.8 分钟），一轮超过该步数自动停止。
+
+日志默认不写文件。加 `--planner-log` 后写到
+`outputs/xtrainer/planner_runs/<时间>/`：
+
+| 文件 | 内容 |
+| --- | --- |
+| `events.jsonl` | 每次查询（原始回复、延迟、切换/保持）和每条命令 |
+| `planner.jsonl` | 每次请求的完整 prompt 文本与原始回复 |
+| `frames/` | 每次查询时 planner 看到的图，可与数据集帧对比，确认裁剪、翻转和颜色一致 |
+| `run.log` | 全部日志 |
+
+控制轨迹仍由 `--log-control` 单独开启；开启后子任务切换也记入其中
+（同时开 `--planner-log` 时写到同一目录的 `control.jsonl`）。
+
+注意：
+
+- 每次 `g` 都重新连接 Pi05，避免被打断的请求把过期回复留在连接里；
+- 用户干预（停止、暂停、手动指定）之后到达的 planner 回复会被丢弃；
+- 终端只是软件控制，不能代替物理急停。
+
 ## 11. 排查与验证范围
 
 | 问题 | 检查 |
@@ -477,7 +560,8 @@ IP、串口与相机参数由客户端命令行设置，服务端配置不控制
 python -m pytest tests/xtrainer -q
 ```
 
-现有测试覆盖通信往返、模拟模型处理链、硬件协议及数据转换/训练启动接口。
+现有测试覆盖通信往返、模拟模型处理链、硬件协议及数据转换/训练启动接口，
+以及 `run_real_planner.py` 的会话逻辑（假 VLM、假相机、假机器人）。
 环境安装脚本与下载工具提供预演模式；Linux 完整安装、整套权重下载、
 真实 v3 写入、GPU 训练与真机表现仍需在目标环境验收。
 
