@@ -180,6 +180,47 @@ def pick_eval_indices(val, n_loss, n_gen, seed):
     return loss_idx, sorted(gen_idx)
 
 
+class TbLogger:
+    """TensorBoard scalars under ``<out>/tb``; a no-op if tensorboard is not installed or --no-tb."""
+
+    def __init__(self, logdir: Path, enabled: bool):
+        self.w = None
+        if not enabled:
+            return
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+        except ImportError:
+            print("tensorboard not installed (pip install tensorboard); TensorBoard logging is off", flush=True)
+            return
+        self.w = SummaryWriter(str(logdir))
+        print(f"TensorBoard: tensorboard --logdir {logdir.parent} --bind_all", flush=True)
+
+    def scalars(self, prefix: str, values: dict, step: int) -> None:
+        if self.w is None:
+            return
+        for k, v in values.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                self.w.add_scalar(f"{prefix}/{k}", v, step)
+
+    def eval(self, ev: dict, step: int) -> None:
+        if self.w is None:
+            return
+        self.scalars("eval", {k: v for k, v in ev.items() if k != "step"}, step)
+        for kind, m in ev["by_kind"].items():
+            self.scalars(f"eval_{kind.replace(' ', '_')}", m, step)
+        text = "\n\n".join(f"**{e['id']}**  \nwant: `{e['want']}`  \ngot: `{e['got']}`" for e in ev["examples"])
+        self.w.add_text("eval/examples", text, step)
+        self.w.flush()
+
+    def text(self, tag: str, value: str) -> None:
+        if self.w is not None:
+            self.w.add_text(tag, value, 0)
+
+    def close(self) -> None:
+        if self.w is not None:
+            self.w.close()
+
+
 def train(args) -> None:
     from peft import LoraConfig, get_peft_model
     from transformers import AutoProcessor, get_cosine_schedule_with_warmup
@@ -228,6 +269,9 @@ def train(args) -> None:
           f"{total_steps} optimizer steps of {args.grad_accum} samples")
 
     metrics_f = open(out / "metrics.jsonl", "a", encoding="utf-8")
+    tb = TbLogger(out / "tb", args.tb)
+    tb.text("run_config", "```\n" + json.dumps(run_cfg, indent=2) + "\n```")
+    grad_norm = 0.0
     best_key, saved = None, []
     step, micro, t0 = 0, 0, time.time()
     t_win = t0
@@ -251,7 +295,7 @@ def train(args) -> None:
             micro += 1
             if micro % args.grad_accum:
                 continue
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
             opt.step()
             sched.step()
             opt.zero_grad(set_to_none=True)
@@ -262,11 +306,12 @@ def train(args) -> None:
                 rec = {"step": step, "epoch": epoch, "loss": run_loss / run_n, "lr": sched.get_last_lr()[0],
                        "tok_per_s": run_tok / max(now - t_win, 1e-6), "elapsed_min": el / 60,
                        "eta_min": el / step * (total_steps - step) / 60,
-                       "mem_gb": torch.cuda.max_memory_allocated() / 2**30}
+                       "grad_norm": grad_norm, "mem_gb": torch.cuda.max_memory_allocated() / 2**30}
                 print(json.dumps({k: (round(v, 5) if isinstance(v, float) else v) for k, v in rec.items()}),
                       flush=True)
                 metrics_f.write(json.dumps(rec) + "\n")
                 metrics_f.flush()
+                tb.scalars("train", {k: v for k, v in rec.items() if k not in ("step", "elapsed_min")}, step)
                 run_loss, run_n, run_tok, t_win = 0.0, 0, 0, time.time()
             if step % args.eval_every == 0 or step == total_steps:
                 ev = evaluate(model, processor, val_recs, loss_idx, gen_idx, data_dir, chat_kwargs,
@@ -275,6 +320,7 @@ def train(args) -> None:
                 print("EVAL " + json.dumps(ev, ensure_ascii=False), flush=True)
                 metrics_f.write(json.dumps({"eval": ev}, ensure_ascii=False) + "\n")
                 metrics_f.flush()
+                tb.eval(ev, step)
                 ckpt = out / f"step-{step:06d}"
                 model.save_pretrained(ckpt)
                 saved.append(ckpt)
@@ -293,6 +339,7 @@ def train(args) -> None:
                 break
         epoch += 1
     metrics_f.close()
+    tb.close()
     print(f"finished; best adapter: {out / 'best'}")
 
 
@@ -342,6 +389,7 @@ def main() -> None:
     ap.add_argument("--keep", type=int, default=2, help="step checkpoints kept besides best/")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--no-tb", dest="tb", action="store_false", help="disable TensorBoard logging (<out>/tb)")
     train(ap.parse_args())
 
 

@@ -62,6 +62,7 @@ pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytor
 cd ~/X-Trainer-Pi05-Lerobot
 pip install -e ".[annotations,training,peft-dep]"        # transformers 5.5.x、peft、accelerate、openai、av
 pip install "fla-core[cuda]==0.6.1"                       # 线性注意力层的 triton kernel，不装会退回很慢的纯 torch 实现
+pip install tensorboard                                   # 训练曲线；不装也能训练，只是不写 TensorBoard
 ```
 
 `fla-core[cuda]` 要用这个包，**不要装 `flash-linear-attention`**：后者要求 transformers ≥5.6.2，和仓库要求的版本冲突。
@@ -214,6 +215,25 @@ python tools/planner/train_planner_lora.py --model ~/models/Qwen3.5-4B --data ~/
 | 保存和验证 | 每 500 步在验证集上算一次 loss，并做一次贪心解码，统计 `instruction` 和 `previous_command` 的准确率。保留最好的 2 个 checkpoint |
 
 耗时先看小试的速度再估，预计几个小时。
+
+### TensorBoard
+
+训练脚本把曲线写到 `<out>/tb`（加 `--no-tb` 关闭），同时照旧写 `<out>/metrics.jsonl`。另开一个 tmux 窗口：
+
+```bash
+conda activate qwen35-train
+tensorboard --logdir ~/planner/runs --bind_all --port 6006
+```
+
+浏览器打开 `http://192.168.20.20:6006`。`--logdir` 指向 `runs/`，smoke 和 v1 会作为两条曲线并排显示。
+
+| 标签 | 内容 |
+|---|---|
+| `train/loss`、`train/lr`、`train/grad_norm` | 每 10 步一个点（`--log-every`）。grad_norm 是裁剪前的值 |
+| `train/tok_per_s`、`train/mem_gb`、`train/eta_min` | 速度、峰值显存、预计剩余分钟 |
+| `eval/val_loss`、`eval/instruction_acc`、`eval/previous_command_acc`、`eval/bad_json` | 每次验证一个点 |
+| `eval_in_progress/*`、`eval_completed/*`、`eval_done/*`、`eval_none/*` | 按样本类型拆开的准确率，重点看 `completed` 和 `done` |
+| TEXT 页：`eval/examples`、`run_config` | 每次验证的 3 条模型输出和目标对照；本次训练的全部参数 |
 
 训练完合并 LoRA，生成用来部署的完整模型：
 
