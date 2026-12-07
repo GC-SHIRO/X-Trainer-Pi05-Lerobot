@@ -28,8 +28,12 @@ DUMMY = np.zeros((1, 1, 3), dtype=np.uint8)
 
 
 def query_frames(length: int, fps: float, interval: float, latency: tuple[float, float], rng: random.Random,
-                 done_margin_s: float = 0.5) -> list[int]:
-    """Frame of every regular query, as the autosteer loop would hit them."""
+                 done_tail_s: float) -> list[int]:
+    """Frame of every regular query, as the autosteer loop would hit them.
+
+    Queries inside the last ``done_tail_s`` seconds are dropped: that window is the "done" scene
+    (box closed, arms pulled back), so labelling it "in progress" would contradict the done samples.
+    """
     frames, t = [], rng.uniform(0.0, 0.5)
     while True:
         f = round(t * fps)
@@ -38,10 +42,16 @@ def query_frames(length: int, fps: float, interval: float, latency: tuple[float,
         if not frames or f > frames[-1]:
             frames.append(f)
         t += interval + rng.uniform(*latency)
-    # The done query sits on the last frame; drop a regular query that would be (almost) the same image.
-    while frames and (length - 1 - frames[-1]) / fps < done_margin_s:
+    while frames and (length - 1 - frames[-1]) / fps < done_tail_s:
         frames.pop()
     return frames
+
+
+def done_frames(length: int, fps: float, done_tail_s: float, n: int, rng: random.Random) -> list[int]:
+    """The last frame plus ``n - 1`` other distinct frames from the last ``done_tail_s`` seconds."""
+    tail = max(0, round(done_tail_s * fps))
+    pool = list(range(max(0, length - 1 - tail), length - 1))
+    return sorted(rng.sample(pool, min(max(n - 1, 0), len(pool)))) + [length - 1]
 
 
 def scene_text(kind: str, prev: str | None, cur: str, end_states: dict[str, str]) -> str:
@@ -54,13 +64,20 @@ def scene_text(kind: str, prev: str | None, cur: str, end_states: dict[str, str]
     return f"最后一步已完成：{end_states[prev]}，所有步骤都已完成"
 
 
-def episode_samples(planner, settings, ep, fps, frames: list[int], tag: str) -> list[dict]:
-    """Samples for one pass over one episode. ``frames`` are the regular query frames."""
+def episode_samples(planner, settings, ep, fps, frames: list[int], dones: list[int], tag: str) -> list[dict]:
+    """Samples for one pass over one episode.
+
+    ``frames`` are the regular query frames; each frame in ``dones`` becomes one "done" sample that
+    follows the last regular query (same history, different image), like the deployed loop would see
+    if it happened to query at that moment.
+    """
     labels = ep.labels
-    seq = [(f, labels[f]) for f in frames] + [(ep.length - 1, DONE)]
+    regular = [(f, labels[f]) for f in frames]
+    seq = regular + [(df, DONE) for df in dones]
     targets: list[dict] = []
     samples = []
-    for k, (f, label) in enumerate(seq):
+    for j, (f, label) in enumerate(seq):
+        k = min(j, len(regular))  # every done sample sits right after the last regular query
         prev = seq[k - 1][1] if k else None
         if label == DONE:
             kind = DONE
@@ -83,7 +100,7 @@ def episode_samples(planner, settings, ep, fps, frames: list[int], tag: str) -> 
         image_paths = [frame_path(ep.index, hf) for hf, _ in hist] + [frame_path(ep.index, f)]
         messages = attach_images(messages, image_paths)
         samples.append({
-            "id": f"{tag}_ep{ep.index:03d}_q{k:03d}",
+            "id": f"{tag}_ep{ep.index:03d}_q{j:03d}",
             "episode": ep.index,
             "frame": f,
             "t": round(f / fps, 3),
@@ -148,6 +165,12 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--episodes", type=int, nargs="*", help="only these episodes (for a quick test)")
+    # Box_280 recordings end ~1-2 s after the arms let go of the closed box (checked on a contact sheet
+    # of the last 8 s of random train episodes): only the last ~1 s reliably looks finished.
+    ap.add_argument("--done-tail-s", type=float, default=1.0,
+                    help="last N seconds of an episode count as the finished scene (no 'in progress' there)")
+    ap.add_argument("--done-samples", type=int, default=3,
+                    help="'done' samples per pass, on distinct frames of the done tail (v1 used 1: last frame)")
     args = ap.parse_args()
 
     settings = load_settings(args.prompt)
@@ -180,8 +203,10 @@ def main() -> None:
             ep = ds.episodes[e]
             for p in range(passes):
                 prng = random.Random(f"{args.seed}-{split}-{e}-{p}")
-                frames = query_frames(ep.length, ds.fps, settings.interval_s, settings.latency_s, prng)
-                samples += episode_samples(planner, settings, ep, ds.fps, frames, f"{split}{p}")
+                frames = query_frames(ep.length, ds.fps, settings.interval_s, settings.latency_s, prng,
+                                      args.done_tail_s)
+                dones = done_frames(ep.length, ds.fps, args.done_tail_s, args.done_samples, prng)
+                samples += episode_samples(planner, settings, ep, ds.fps, frames, dones, f"{split}{p}")
         for s in samples:
             need.setdefault(s["episode"], set()).update(
                 int(Path(b["image"]).stem) for m in s["messages"] if isinstance(m["content"], list)
@@ -207,6 +232,8 @@ def main() -> None:
         "val_episodes": val_eps,
         "train_passes": args.train_passes,
         "val_passes": args.val_passes,
+        "done_tail_s": args.done_tail_s,
+        "done_samples": args.done_samples,
         "settings": settings.to_json(),
         "stats": stats,
     }

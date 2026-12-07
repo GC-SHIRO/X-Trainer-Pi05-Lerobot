@@ -520,7 +520,9 @@ planner 参数：
 | `--planner-log-dir DIR` | — | 指定日志目录，同时开启 `--planner-log` |
 | `--plain` | 关 | 不用 prompt_toolkit，改用普通输入（无状态栏，回车显示状态） |
 
-`--max-steps` 在此脚本中默认 6000（21 Hz 下约 4.8 分钟），一轮超过该步数自动停止。
+`--max-steps` 在此脚本中默认 4014，等于训练集里最长一条 episode 的帧数（Box_280 ep20，21 Hz 下 191.1 秒），
+一轮执行到这个步数自动停止，机械臂停在当前位置。这就是任务结束的方式：planner 基本不会主动回答 "done"
+（训练数据只有每条 episode 的最后一帧标为 done），所以不依赖它。换了数据集要按新的最长 episode 重新设。
 
 日志默认不写文件。加 `--planner-log` 后写到
 `outputs/xtrainer/planner_runs/<时间>/`：

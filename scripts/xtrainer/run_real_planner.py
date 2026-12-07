@@ -50,7 +50,10 @@ from deploy.xtrainer.real.hardware.realsense_camera import build_xtrainer_camera
 
 UI = logging.getLogger("planner_ui")
 DEFAULT_LOG_ROOT = REPO_ROOT / "outputs" / "xtrainer" / "planner_runs"
-DEFAULT_MAX_STEPS = 6000  # ~4.8 min at 21 Hz; run_real.py's 1000 (~48 s) is shorter than one fold
+# Episode timeout = the longest training episode of Box_280 (ep 20: 4014 frames, 191.1 s at 21 Hz).
+# The planner rarely answers "done" (training labels only the very last frame as done), so this
+# step limit is what ends a fold. One step = one executed action at --control-hz = one dataset frame.
+DEFAULT_MAX_STEPS = 4014
 RESETTING = "复位中"
 
 

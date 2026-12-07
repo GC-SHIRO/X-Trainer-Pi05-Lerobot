@@ -344,20 +344,66 @@ def train(args) -> None:
 
 
 def merge(args) -> None:
-    from peft import PeftModel
+    """Merge a LoRA adapter into the base checkpoint at the safetensors level.
 
-    out = Path(args.out).expanduser()
+    Not done via transformers' merge_and_unload + save_pretrained: for Qwen3.5 that path
+    writes the vision tower as `model.language_model.visual.*` (vLLM expects `model.visual.*`),
+    drops the `mtp.*` weights and casts the fp32 `A_log` / linear-attention norms to bf16.
+    Here every base shard is copied tensor by tensor with its original name and dtype; only the
+    LoRA target weights change: W += (alpha / r) * B @ A, computed in fp32.
+    """
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
     base_dir = Path(args.model).expanduser()
-    model = load_model(str(base_dir))
-    model = PeftModel.from_pretrained(model, str(Path(args.lora).expanduser())).merge_and_unload()
-    model.save_pretrained(out, safe_serialization=True)
-    # Tokenizer, chat template and processor configs are copied verbatim from the base model.
+    lora_dir = Path(args.lora).expanduser()
+    out = Path(args.out).expanduser()
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit(f"{out} is not empty; remove it or choose another --out")
+    out.mkdir(parents=True, exist_ok=True)
+
+    cfg = json.loads((lora_dir / "adapter_config.json").read_text())
+    if cfg.get("use_dora") or cfg.get("use_rslora") or cfg.get("fan_in_fan_out") \
+            or cfg.get("rank_pattern") or cfg.get("alpha_pattern") or cfg.get("modules_to_save"):
+        raise SystemExit("adapter uses options this merger does not handle (dora/rslora/patterns/modules_to_save)")
+    scale = cfg["lora_alpha"] / cfg["r"]
+
+    # adapter key "base_model.model.<module>.lora_A.weight" -> base key "<module>.weight"
+    lora: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
+    with safe_open(str(lora_dir / "adapter_model.safetensors"), "pt") as f:
+        for k in f.keys():
+            prefix = "base_model.model."
+            if not k.startswith(prefix) or not k.endswith((".lora_A.weight", ".lora_B.weight")):
+                raise SystemExit(f"unexpected adapter key: {k}")
+            mod, ab = k[len(prefix):].rsplit(".lora_", 1)
+            lora[mod + ".weight"][ab[0]] = f.get_tensor(k)
+
+    pending = set(lora)
+    shards = sorted(base_dir.glob("*.safetensors"))
+    for shard in shards:
+        tensors = {}
+        with safe_open(str(shard), "pt") as f:
+            metadata = f.metadata()
+            for k in f.keys():
+                t = f.get_tensor(k)
+                if k in lora:
+                    a, b = lora[k]["A"].float(), lora[k]["B"].float()
+                    delta = (b @ a) * scale
+                    if delta.shape != t.shape:
+                        raise SystemExit(f"{k}: delta {tuple(delta.shape)} vs base {tuple(t.shape)}")
+                    t = (t.float() + delta).to(t.dtype)
+                    pending.discard(k)
+                tensors[k] = t.contiguous()
+        save_file(tensors, str(out / shard.name), metadata=metadata or {"format": "pt"})
+        print(f"  {shard.name}: {len(tensors)} tensors", flush=True)
+    if pending:
+        raise SystemExit(f"{len(pending)} adapter weights have no matching base weight, e.g. {sorted(pending)[:3]}")
+
+    # Everything else (config, index, tokenizer, chat template, processor) is copied verbatim.
     for f in base_dir.iterdir():
-        if f.is_file() and not f.name.endswith(".safetensors") and f.name not in {
-            "config.json", "model.safetensors.index.json", "generation_config.json", "README.md"
-        }:
+        if f.is_file() and not f.name.endswith(".safetensors") and f.name != "README.md":
             shutil.copy2(f, out / f.name)
-    print(f"merged model -> {out}")
+    print(f"merged {len(lora)} LoRA weights (scale {scale}) -> {out}")
 
 
 def main() -> None:
