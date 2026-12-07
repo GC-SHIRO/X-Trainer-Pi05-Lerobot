@@ -244,6 +244,21 @@ python tools/planner/train_planner_lora.py merge --model ~/models/Qwen3.5-4B \
 
 合并时会把 processor、`chat_template.jinja` 一起复制过去。
 
+### 抽样对照图（`tools/planner/compare_samples.py`）
+
+随机抽几条样本，把模型回答和期望回答画在一张图里。原始模型（不训练）总会参与对比，`--lora 名字=目录` 可以再加一个或多个训练好的 adapter。不需要 vLLM，直接用 transformers 加载，显存约 10G，所以要等训练停下来再跑。
+
+```bash
+# 原始模型 vs 期望，验证集随机 10 条
+python tools/planner/compare_samples.py --model ~/models/Qwen3.5-4B --data ~/planner/sft_v1 \
+    --out ~/planner/compare/base
+# 原始模型 vs smoke adapter，每种 kind 都抽到
+python tools/planner/compare_samples.py --model ~/models/Qwen3.5-4B --data ~/planner/sft_v1 \
+    --lora smoke=~/planner/runs/smoke/best --balanced --out ~/planner/compare/smoke
+```
+
+输出 `compare.png`（每条样本一行：当前帧和历史帧缩略图，期望回答，各模型回答，`previous_command` 和 `instruction` 对的标绿、错的标红）和 `results.json`（原始回答文本）。`--seed` 换一批样本，`--ids` 指定样本，`--device cpu` 可以在 GPU 被占时用 CPU 跑（很慢）。
+
 ## 8. 离线评估【我写 `tools/planner/eval_planner.py`】
 
 ```bash
