@@ -13,6 +13,10 @@ string Pi05 receives on its next chunk request. "done" stops the arms where they
     # cameras + planner only, no arms, no Pi05: fold by hand and watch the planner
     python scripts/xtrainer/run_real_planner.py --planner-only
 
+    # watch the planner while folding by teleoperation: the collection TUI must leave the cameras free
+    python experiments/run_tui.py --no-cameras          # in X-Trainer-Data-tui
+    python scripts/xtrainer/run_real_planner.py --planner-only --planner-log [--planner-interval 1.5]
+
 Commands are shown at the bottom of the screen. Nothing is written to disk unless asked:
 --planner-log (or --planner-log-dir DIR) writes events.jsonl (every query and command),
 planner.jsonl (full planner exchanges), frames/ (the image each query saw) and run.log (all logs);
@@ -74,6 +78,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     group.add_argument("--planner-model", default="planner", help="served model name")
     group.add_argument("--planner-prompt", default=str(DEFAULT_PROMPT), help="planner_prompt.yaml")
     group.add_argument("--planner-timeout", type=float, default=10.0, help="seconds per planner request")
+    group.add_argument("--planner-interval", type=float, default=None,
+                       help="seconds between planner queries; default: interval_s of --planner-prompt "
+                            "(what the planner was trained with; other values change what its history shows)")
     group.add_argument("--planner-max-errors", type=int, default=3,
                        help="stop the arms after this many planner errors in a row; 0 = never")
     group.add_argument("--planner-log", action="store_true",
@@ -90,6 +97,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--host is required unless --planner-only")
         if not args.execute:
             parser.error("pass --execute only after completing the safety checks (or use --planner-only)")
+    if args.planner_interval is not None and args.planner_interval <= 0:
+        parser.error("--planner-interval must be > 0")
     rr._validate_args(args)
     return args
 
@@ -170,6 +179,8 @@ class App:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.settings = load_settings(args.planner_prompt)
+        if args.planner_interval is not None:
+            self.settings.interval_s = args.planner_interval
         self.n_instr = len(self.settings.instructions)
         self.log_dir: Path | None = None  # file logging is opt-in: --planner-log / --planner-log-dir
         if args.planner_log or args.planner_log_dir is not None:
