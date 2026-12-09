@@ -272,6 +272,9 @@ class App:
         self.say(f"日志目录 {self.log_dir}" if self.log_dir else "未写日志文件（需要时加 --planner-log）")
         self.say(f"planner {a.planner_api_base} model={a.planner_model} 间隔 {self.settings.interval_s}s "
                  f"历史 {self.settings.history} 目标 '{self.session.goal}'")
+        rr.set_rotate_right_wrist(a.rotate_right_wrist)
+        self.say("右手相机画面旋转 180°：" + ("开（匹配未做 5.2 纠正的数据集，如 Box_280）" if a.rotate_right_wrist
+                                          else "关（--no-rotate-right-wrist）"))
         if a.planner_only:
             self.cameras = build_xtrainer_cameras(
                 top_serial=a.camera_top_serial, left_wrist_serial=a.camera_left_wrist_serial,

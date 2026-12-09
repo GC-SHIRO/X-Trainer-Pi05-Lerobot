@@ -38,6 +38,7 @@ def live_images(args) -> dict[str, np.ndarray]:
     from deploy.xtrainer.real.hardware.realsense_camera import build_xtrainer_cameras
 
     run_real = load_run_real()
+    run_real.set_rotate_right_wrist(args.rotate_right_wrist)
     cameras = build_xtrainer_cameras(top_serial=args.top_serial, left_wrist_serial=args.left_wrist_serial,
                                      right_wrist_serial=args.right_wrist_serial)
     try:
@@ -79,9 +80,12 @@ def main():
     ap.add_argument("--top-serial", default=TOP_CAMERA_SERIAL)
     ap.add_argument("--left-wrist-serial", default=LEFT_WRIST_CAMERA_SERIAL)
     ap.add_argument("--right-wrist-serial", default=RIGHT_WRIST_CAMERA_SERIAL)
+    ap.add_argument("--rotate-right-wrist", action=argparse.BooleanOptionalAction, default=True,
+                    help="same switch as run_real / run_real_planner")
     args = ap.parse_args()
 
-    rows = [("live (policy input)", live_images(args)),
+    live = "live (policy input, right rotated)" if args.rotate_right_wrist else "live (policy input)"
+    rows = [(live, live_images(args)),
             (f"train ep{args.episode} t={args.time:g}s", dataset_images(args.dataset.expanduser(), args.episode, args.time))]
     w, h = 320, 240
     sheet = Image.new("RGB", (w * len(CAMS), h * len(rows)))

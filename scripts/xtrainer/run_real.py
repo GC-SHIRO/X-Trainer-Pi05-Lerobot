@@ -170,12 +170,30 @@ def _flip_vertical(image: np.ndarray) -> np.ndarray:
 def _flip_horizontal(image: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(image[:, ::-1])
 
+# The X-trainer collector (X-Trainer-Data-tui) saves the top and right-wrist images rotated by
+# 180 degrees and the left-wrist image unrotated. Datasets that skipped the README 5.2 correction
+# (e.g. Box_280) therefore hold a rotated right wrist, so the live right-wrist image must be rotated
+# too. Turn this off (--no-rotate-right-wrist) only for checkpoints trained on corrected datasets.
+_ROTATE_RIGHT_WRIST = True
+
+
+def set_rotate_right_wrist(enabled: bool) -> None:
+    global _ROTATE_RIGHT_WRIST
+    _ROTATE_RIGHT_WRIST = bool(enabled)
+    _LOGGER.info("Right-wrist image rotation (180 deg) %s", "ON" if _ROTATE_RIGHT_WRIST else "OFF")
+
+
+def _rotate_180(image: np.ndarray) -> np.ndarray:
+    return _flip_horizontal(_flip_vertical(image))
+
+
 def policy_images(observation: dict[str, Any]) -> dict[str, np.ndarray]:
     """Camera images as the policy (and the training dataset) sees them."""
+    right = observation[RIGHT_WRIST_IMAGE_KEY]
     return {
-        "top": _flip_horizontal(_flip_vertical(_crop_top_image(observation[TOP_IMAGE_KEY]))),
+        "top": _rotate_180(_crop_top_image(observation[TOP_IMAGE_KEY])),
         "left_wrist": observation[LEFT_WRIST_IMAGE_KEY],
-        "right_wrist": observation[RIGHT_WRIST_IMAGE_KEY],
+        "right_wrist": _rotate_180(right) if _ROTATE_RIGHT_WRIST else right,
     }
 
 
@@ -453,6 +471,10 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
         action="store_true",
         help="Explicitly allow enabling and moving the real robot",
     )
+    parser.add_argument("--rotate-right-wrist", action=argparse.BooleanOptionalAction, default=True,
+                        help="Rotate the right-wrist image 180 deg before sending it to the policy, matching "
+                             "datasets recorded by the X-trainer collector without the README 5.2 correction "
+                             "(e.g. Box_280). Use --no-rotate-right-wrist for corrected datasets.")
     parser.add_argument("--no-ema", action="store_true", help="Disable joint and gripper EMA filtering")
     parser.add_argument("--joint-ema-alpha", type=float, default=0.25,
                         help="Joint EMA weight in (0, 1]; smaller values smooth more and add lag")
@@ -504,6 +526,7 @@ async def run(
     environment: Any | None = None,
 ) -> None:
     _validate_args(args)
+    set_rotate_right_wrist(getattr(args, "rotate_right_wrist", True))
     if not args.execute:
         raise RuntimeError("Real-robot motion is disabled; pass --execute only after completing safety checks")
 
