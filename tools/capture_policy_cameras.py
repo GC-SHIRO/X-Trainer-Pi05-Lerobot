@@ -29,6 +29,7 @@ CAMS = ("top", "left_wrist", "right_wrist")
 def load_run_real():
     spec = importlib.util.spec_from_file_location("run_real", ROOT / "scripts/xtrainer/run_real.py")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look the module up while the class is built
     spec.loader.exec_module(module)
     return module
 
