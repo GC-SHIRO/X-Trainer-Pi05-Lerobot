@@ -173,8 +173,8 @@ def _flip_horizontal(image: np.ndarray) -> np.ndarray:
 # The X-trainer collector (X-Trainer-Data-tui) saves the top and right-wrist images rotated by
 # 180 degrees and the left-wrist image unrotated. Datasets that skipped the README 5.2 correction
 # (e.g. Box_280) therefore hold a rotated right wrist, so the live right-wrist image must be rotated
-# too. Turn this off (--no-rotate-right-wrist) only for checkpoints trained on corrected datasets.
-_ROTATE_RIGHT_WRIST = True
+# too: pass --rotate-right-wrist for checkpoints trained on such datasets. Off by default.
+_ROTATE_RIGHT_WRIST = False
 
 
 def set_rotate_right_wrist(enabled: bool) -> None:
@@ -471,10 +471,10 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
         action="store_true",
         help="Explicitly allow enabling and moving the real robot",
     )
-    parser.add_argument("--rotate-right-wrist", action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument("--rotate-right-wrist", action="store_true",
                         help="Rotate the right-wrist image 180 deg before sending it to the policy, matching "
                              "datasets recorded by the X-trainer collector without the README 5.2 correction "
-                             "(e.g. Box_280). Use --no-rotate-right-wrist for corrected datasets.")
+                             "(e.g. Box_280). Off by default (raw image, as for corrected datasets).")
     parser.add_argument("--no-ema", action="store_true", help="Disable joint and gripper EMA filtering")
     parser.add_argument("--joint-ema-alpha", type=float, default=0.25,
                         help="Joint EMA weight in (0, 1]; smaller values smooth more and add lag")
@@ -526,7 +526,7 @@ async def run(
     environment: Any | None = None,
 ) -> None:
     _validate_args(args)
-    set_rotate_right_wrist(getattr(args, "rotate_right_wrist", True))
+    set_rotate_right_wrist(getattr(args, "rotate_right_wrist", False))
     if not args.execute:
         raise RuntimeError("Real-robot motion is disabled; pass --execute only after completing safety checks")
 

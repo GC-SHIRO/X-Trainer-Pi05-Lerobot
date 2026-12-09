@@ -80,7 +80,7 @@ def main():
     ap.add_argument("--top-serial", default=TOP_CAMERA_SERIAL)
     ap.add_argument("--left-wrist-serial", default=LEFT_WRIST_CAMERA_SERIAL)
     ap.add_argument("--right-wrist-serial", default=RIGHT_WRIST_CAMERA_SERIAL)
-    ap.add_argument("--rotate-right-wrist", action=argparse.BooleanOptionalAction, default=True,
+    ap.add_argument("--rotate-right-wrist", action="store_true",
                     help="same switch as run_real / run_real_planner")
     args = ap.parse_args()
 
