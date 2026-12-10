@@ -20,7 +20,7 @@ def main():
         failures.append("Python 3.12+ required")
     for name in ("torch", "torchvision", "torchcodec", "av", "cv2", "datasets", "pyarrow",
                  "transformers", "accelerate", "wandb", "msgpack", "aiohttp", "yaml",
-                 "serial", "pyrealsense2", "huggingface_hub", "modelscope",
+                 "serial", "pyrealsense2", "huggingface_hub", "modelscope", "openai", "prompt_toolkit",
                  "lerobot.policies.pi05", "deploy.xtrainer"):
         try:
             module = importlib.import_module(name)

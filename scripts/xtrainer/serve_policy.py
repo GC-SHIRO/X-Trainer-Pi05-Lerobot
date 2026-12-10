@@ -22,7 +22,8 @@ async def serve(args):
     if not checkpoint.is_absolute():
         checkpoint = ROOT / checkpoint
     count = args.actions_per_chunk if args.actions_per_chunk is not None else policy["actions_per_chunk"]
-    adapter = PI05XTrainerPolicy(checkpoint, args.device or policy["device"], count, rtc=policy.get("rtc"))
+    adapter = PI05XTrainerPolicy(checkpoint, args.device or policy["device"], count, rtc=policy.get("rtc"),
+                                 base_model=args.base_model)
     server = XTrainerWebSocketPolicyServer(
         adapter, host=args.host or network["host"],
         port=args.port if args.port is not None else network["port"],
@@ -40,6 +41,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(ROOT / "configs/xtrainer/deploy.yaml"))
     parser.add_argument("--checkpoint", "--model-path")
+    parser.add_argument("--base-model", help="Pi05 base for a LoRA checkpoint (default: the path recorded in adapter_config.json)")
     parser.add_argument("--device")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)

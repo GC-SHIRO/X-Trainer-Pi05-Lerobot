@@ -12,18 +12,21 @@ CAMERAS = ("top", "left_wrist", "right_wrist")
 class PI05XTrainerPolicy:
     """Load a fine-tuned 14-joint checkpoint and its saved normalization pipeline."""
 
-    def __init__(self, checkpoint, device="cuda", actions_per_chunk=50, rtc=None):
+    def __init__(self, checkpoint, device="cuda", actions_per_chunk=50, rtc=None, base_model=None):
         import torch
         from lerobot.policies import PI05Config, make_pre_post_processors
         from lerobot.policies.pi05.modeling_pi05 import PI05Policy
 
         path = Path(checkpoint).resolve()
-        for filename in ("config.json", "model.safetensors",
+        # A LoRA checkpoint (lerobot_train --peft) stores adapter weights instead of model.safetensors;
+        # it is served unmerged on top of the Pi05 base it was trained from.
+        is_adapter = (path / "adapter_config.json").is_file()
+        weights = "adapter_model.safetensors" if is_adapter else "model.safetensors"
+        for filename in ("config.json", weights,
                          "policy_preprocessor.json", "policy_postprocessor.json"):
             if not (path / filename).is_file():
                 raise FileNotFoundError(f"Deploy a complete fine-tuned checkpoint: missing {path / filename}")
-        if (path / "adapter_config.json").exists():
-            raise ValueError("Merge adapter weights into a complete checkpoint before deployment")
+        base = self.resolve_base_model(path, base_model) if is_adapter else None
         config = PI05Config.from_pretrained(path)
         if config.type != "pi05":
             raise ValueError("Expected a Pi05 checkpoint")
@@ -40,12 +43,36 @@ class PI05XTrainerPolicy:
                 raise ValueError("RTC requires the full checkpoint chunk_size")
         config.device = device
         config.compile_model = False
-        self.policy = PI05Policy.from_pretrained(path, config=config).eval()
+        if is_adapter:
+            from peft import PeftModel
+
+            logging.getLogger(__name__).info("Loading LoRA adapter %s on base %s", path, base)
+            config.use_peft = False
+            policy = PI05Policy.from_pretrained(base, config=config)
+            # LoRA layers are injected in place; keep the PI05Policy so every call stays unchanged.
+            self.policy = PeftModel.from_pretrained(policy, str(path)).get_base_model().eval()
+        else:
+            self.policy = PI05Policy.from_pretrained(path, config=config).eval()
         self.preprocessor, self.postprocessor = make_pre_post_processors(
             policy_cfg=config, pretrained_path=path,
             preprocessor_overrides={"device_processor": {"device": device}},
         )
         self.actions_per_chunk = actions_per_chunk
+
+    @staticmethod
+    def resolve_base_model(path, base_model=None):
+        """Base checkpoint for a LoRA adapter: explicit path, else the one recorded at training time."""
+        import json
+
+        recorded = json.loads((path / "adapter_config.json").read_text(encoding="utf-8")).get("base_model_name_or_path")
+        candidates = [Path(base_model)] if base_model else [Path(recorded)] if recorded else []
+        for candidate in candidates:
+            if (candidate / "model.safetensors").is_file():
+                return candidate.resolve()
+        raise FileNotFoundError(
+            f"LoRA checkpoint needs its Pi05 base: {candidates[0] if candidates else 'no base recorded'} "
+            "has no model.safetensors; pass --base-model DIR (the same weights used for training)"
+        )
 
     @staticmethod
     def validate_config(config, count):

@@ -10,26 +10,51 @@
 
 ## 流程
 
-```bash
-# 0. 复制数据集（原始数据不动）
-cp -r /data/fold_box /data/fold_box_subtask
+以下命令按当前部署写（dobot@192.168.20.118，仓库 `~/X-Trainer-Pi05-Lerobot`，conda 环境 `xtrainer-pi05`），
+在仓库根目录执行：
 
-# 1. 写好子任务清单（参考 subtasks.example.yaml）
-cp tools/subtask_annotator/subtasks.example.yaml /data/subtasks.yaml
+```bash
+conda activate xtrainer-pi05
+cd ~/X-Trainer-Pi05-Lerobot
+ROOT=~/dataset/Box_280                         # 标注用的副本，会被就地修改
+SUB=tools/subtask_annotator/subtasks.yaml      # 子任务清单
+
+# 0. 复制数据集（原始数据不动）。Box_280 本身就是副本，备份见下方“数据集状态”
+# cp -a <原始数据集> $ROOT
+
+# 1. 写好子任务清单：可从两个示例改（区别只在 text 是英文还是中文，开始标注后不要再换）
+# cp tools/subtask_annotator/subtasks.example.en.yaml $SUB   # 英文 text（推荐）
+# cp tools/subtask_annotator/subtasks.example.zh.yaml $SUB   # 中文 text
 
 # 2. 把子任务追加到 tasks.parquet（可重复执行，只追加缺少的）
-python tools/subtask_annotator/annotator.py --root /data/fold_box_subtask --subtasks /data/subtasks.yaml init
+python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB init
 
-# 3. 启动网站，组员用 http://<本机IP>:8765 访问
-python tools/subtask_annotator/annotator.py --root /data/fold_box_subtask --subtasks /data/subtasks.yaml serve --port 8765
+# 3. 启动网站，组员用 http://192.168.20.118:8765 访问（建议在 tmux 里跑）
+python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB serve --host 0.0.0.0 --port 8765
+
+# 3b. 远程访问（经公网服务器转发）带宽不够时：先生成低码率预览视频，再带 --preview-dir 启动
+#     预览版放在数据集外面，帧数和每帧时间戳与原视频逐一校验一致；默认 360p / crf 28，体积约原来的 1/15
+python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB preview --out ~/dataset/Box_280_preview
+python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB serve --port 8765 --preview-dir ~/dataset/Box_280_preview
 
 # 4. 随时查看进度、检查一致性
-python tools/subtask_annotator/annotator.py --root /data/fold_box_subtask --subtasks /data/subtasks.yaml verify
+python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB verify
 
 # 5. 全部标完后收尾：删掉原始 task，子任务按清单顺序重新编号为 0..N-1
-python tools/subtask_annotator/annotator.py --root /data/fold_box_subtask --subtasks /data/subtasks.yaml finalize        # 先看计划
-python tools/subtask_annotator/annotator.py --root /data/fold_box_subtask --subtasks /data/subtasks.yaml finalize --yes  # 执行
+python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB finalize        # 先看计划
+python tools/subtask_annotator/annotator.py --root $ROOT --subtasks $SUB finalize --yes  # 执行
 ```
+
+### 数据集状态（Box_280）
+
+- 280 条 episode，480,794 帧，3 路相机（top / left_wrist / right_wrist），h264。
+- **fps 已从 30 改为 21**（原始数据实测采集约 21 Hz）。只改了时间轴：`timestamp` 列、视频分段起止时间、
+  timestamp 统计量、`info.json`；mp4 无损重封装为 21fps，每帧时间戳精确为 k/21，帧内容不变。
+- **ep225 删掉了最后一帧**（right_wrist 视频比数据少 1 帧）：length 2274 → 2273，之后各帧全局 index 减 1，
+  stats.json 重新汇总。top / left_wrist 视频里多出的那一帧留在 mp4 中，不再被引用。
+- 用到的脚本：`tools/dataset_fixes/lerobot_v3_refps.py`、`tools/dataset_fixes/lerobot_v3_drop_last_frame.py`。
+- 备份：`~/dataset/Box_280_fps30_bak`（改 fps 前的完整数据集，26G）、
+  `~/dataset/Box_280_pre_ep225fix`（删帧前的 data + meta）。确认无误后可删除。
 
 收尾后：
 
@@ -49,12 +74,14 @@ for i in [0, 1000, 50000, len(ds) - 1]:
 - **编辑页**：
   - 打开时自动加编辑锁；别人正在编辑的 episode 只能只读查看。
   - 锁 30 分钟无操作自动释放；离开页面、关闭标签页时会主动释放。
-  - 没标过的 episode 默认整条是第一个子任务。播放或拖动到某一步结束的位置，按 **B** 切分，新段自动建议成清单里的下一步。
+  - 没标过的 episode 是一整段、未选子任务。播放或拖动到某一步结束的位置，按 **B** 切分；新段也是未选状态。
+  - 子任务由标注员自己选：按数字键 **0–9** 把当前帧所在的段设成对应 id，或者在右侧表格的下拉框里选。
+    网页不假设顺序（比如 5/6 先后不固定、7/8 二选一），只提示：时长不到 1 秒的段、相邻两段子任务相同。
   - 时间轴上的竖线可以拖动微调；点击选中后按 **Delete** 删除（并入前一段）。
   - 右侧表格可以改每段的子任务、跳转、把起点设成当前帧。
   - **Ctrl+S** 保存。每段都必须选了子任务才能保存。
 
-快捷键：空格 播放/暂停；←/→ 一帧；Shift+←/→ 一秒；B 切分；Delete 删除边界；Ctrl+S 保存。
+快捷键：空格 播放/暂停；←/→ 一帧；Shift+←/→ 一秒；B 切分；0–9 选子任务；Delete 删除边界；Ctrl+S 保存。
 
 ## 写入了什么
 

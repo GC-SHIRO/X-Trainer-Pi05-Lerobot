@@ -170,14 +170,37 @@ def _flip_vertical(image: np.ndarray) -> np.ndarray:
 def _flip_horizontal(image: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(image[:, ::-1])
 
+# The X-trainer collector (X-Trainer-Data-tui) saves the top and right-wrist images rotated by
+# 180 degrees and the left-wrist image unrotated. Datasets that skipped the README 5.2 correction
+# (e.g. Box_280) therefore hold a rotated right wrist, so the live right-wrist image must be rotated
+# too: pass --rotate-right-wrist for checkpoints trained on such datasets. Off by default.
+_ROTATE_RIGHT_WRIST = False
+
+
+def set_rotate_right_wrist(enabled: bool) -> None:
+    global _ROTATE_RIGHT_WRIST
+    _ROTATE_RIGHT_WRIST = bool(enabled)
+    _LOGGER.info("Right-wrist image rotation (180 deg) %s", "ON" if _ROTATE_RIGHT_WRIST else "OFF")
+
+
+def _rotate_180(image: np.ndarray) -> np.ndarray:
+    return _flip_horizontal(_flip_vertical(image))
+
+
+def policy_images(observation: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Camera images as the policy (and the training dataset) sees them."""
+    right = observation[RIGHT_WRIST_IMAGE_KEY]
+    return {
+        "top": _rotate_180(_crop_top_image(observation[TOP_IMAGE_KEY])),
+        "left_wrist": observation[LEFT_WRIST_IMAGE_KEY],
+        "right_wrist": _rotate_180(right) if _ROTATE_RIGHT_WRIST else right,
+    }
+
+
 def _policy_payload(observation: dict[str, Any]) -> dict[str, Any]:
     return {
         "state": observation[STATE_KEY],
-        "images": {
-            "top": _flip_horizontal(_flip_vertical(_crop_top_image(observation[TOP_IMAGE_KEY]))),
-            "left_wrist": observation[LEFT_WRIST_IMAGE_KEY],
-            "right_wrist": observation[RIGHT_WRIST_IMAGE_KEY],
-        },
+        "images": policy_images(observation),
         "task": observation[TASK_KEY],
     }
 
@@ -338,7 +361,11 @@ def build_environment(args: argparse.Namespace) -> XTrainerRealEnvironment:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run Pi05 on an X-trainer robot")
+    return build_parser().parse_args(argv)
+
+
+def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
+    parser = parser or argparse.ArgumentParser(description="Run Pi05 on an X-trainer robot")
     parser.add_argument("--host", required=True, help="Pi05 policy server address")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--task", default="pick up the object")
@@ -444,6 +471,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Explicitly allow enabling and moving the real robot",
     )
+    parser.add_argument("--rotate-right-wrist", action="store_true",
+                        help="Rotate the right-wrist image 180 deg before sending it to the policy, matching "
+                             "datasets recorded by the X-trainer collector without the README 5.2 correction "
+                             "(e.g. Box_280). Off by default (raw image, as for corrected datasets).")
     parser.add_argument("--no-ema", action="store_true", help="Disable joint and gripper EMA filtering")
     parser.add_argument("--joint-ema-alpha", type=float, default=0.25,
                         help="Joint EMA weight in (0, 1]; smaller values smooth more and add lag")
@@ -451,7 +482,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Gripper EMA weight in (0, 1]; --bin-gripper takes precedence")
     parser.add_argument("--gripper-ema-jump-threshold", type=float, default=0.4,
                         help="Gripper change above which EMA is bypassed, in normalized opening units")
-    return parser.parse_args(argv)
+    return parser
 
 
 def _validate_args(args: argparse.Namespace) -> None:
@@ -495,6 +526,7 @@ async def run(
     environment: Any | None = None,
 ) -> None:
     _validate_args(args)
+    set_rotate_right_wrist(getattr(args, "rotate_right_wrist", False))
     if not args.execute:
         raise RuntimeError("Real-robot motion is disabled; pass --execute only after completing safety checks")
 
