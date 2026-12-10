@@ -8,11 +8,15 @@ Run directly to print what the settings resolve to (system prompt, instructions,
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import os
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
@@ -69,11 +73,43 @@ def load_settings(path: str | Path = DEFAULT_PROMPT) -> Settings:
     )
 
 
+PROXY_ENV_VARS = ("all_proxy", "http_proxy", "https_proxy")
+
+
+def _is_local_host(api_base: str) -> bool:
+    host = urlparse(api_base).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback
+
+
+@contextmanager
+def _without_proxy_env(api_base: str):
+    """Hide proxy variables while the HTTP client is built, for a planner on the LAN / this machine.
+
+    The client reads them only at construction. A LAN server never needs a proxy, and a shell-wide
+    ``all_proxy=socks://...`` (e.g. a Clash setup) even makes httpx refuse to start.
+    """
+    if not _is_local_host(api_base):
+        yield
+        return
+    saved = {k: os.environ.pop(k) for k in list(os.environ) if k.lower() in PROXY_ENV_VARS}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
 def make_planner(settings: Settings, *, api_base: str = "http://localhost:8000/v1", model_id: str = "planner",
                  client=None, log_path: str | None = None, request_timeout_s: float = 60.0):
     """The deployment planner (``VlmPlanner``) configured from the settings.
 
     ``client=None`` builds the real OpenAI client; pass any object to only render prompts.
+    Proxy environment variables are ignored when ``api_base`` is a private / loopback address.
     """
     from lerobot.rollout.planner import PlannerConfig, VlmPlanner
 
@@ -93,7 +129,8 @@ def make_planner(settings: Settings, *, api_base: str = "http://localhost:8000/v
         history=settings.history,
         log_path=log_path,
     )
-    return VlmPlanner(cfg, settings.robot_type, None, client=client)
+    with _without_proxy_env(api_base):
+        return VlmPlanner(cfg, settings.robot_type, None, client=client)
 
 
 def subtask_query(goal: str, history: tuple = ()):
